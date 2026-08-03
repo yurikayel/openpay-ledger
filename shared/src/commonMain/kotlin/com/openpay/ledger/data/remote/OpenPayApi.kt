@@ -20,6 +20,9 @@ class OpenPayApi @Inject constructor(
     suspend fun getAccount(id: String): Account =
         client.get("$baseUrl/api/v1/accounts/$id").body()
 
+    suspend fun listAccounts(): List<Account> =
+        client.get("$baseUrl/api/v1/accounts").body()
+
     suspend fun getStatement(id: String): List<Transaction> =
         client.get("$baseUrl/api/v1/accounts/$id/statement").body()
 

@@ -18,6 +18,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import com.openpay.ledger.domain.model.AccountStatus
 import com.openpay.ledger.presentation.HomeUiState
 import com.openpay.ledger.presentation.HomeViewModel
 
@@ -37,6 +38,9 @@ fun HomeScreen(
     onRefresh: () -> Unit,
     onPay: () -> Unit,
 ) {
+    val isBlocked = state.account?.status == AccountStatus.BLOCKED
+    val busy = state.isRefreshing || state.isPaying
+
     Column(
         modifier = Modifier.fillMaxSize().padding(20.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -45,20 +49,39 @@ fun HomeScreen(
         Text("Senior portfolio — KMP · Room · Ktor · PostgreSQL", style = MaterialTheme.typography.bodySmall)
 
         when {
-            state.isLoading && state.account == null -> CircularProgressIndicator()
+            state.isLoading && state.account == null -> {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    CircularProgressIndicator(modifier = Modifier.padding(4.dp))
+                    Text("Loading account…")
+                }
+            }
             state.error != null -> Text("Error: ${state.error}", color = MaterialTheme.colorScheme.error)
         }
 
         state.account?.let { account ->
             Text(account.ownerName, style = MaterialTheme.typography.titleLarge)
             Text(formatMoney(account.balanceCents), style = MaterialTheme.typography.displaySmall)
+            Text(
+                "Status: ${account.status.name}",
+                color = if (isBlocked) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+            )
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(onClick = onRefresh) { Text("Sync") }
-                Button(onClick = onPay) { Text("Pay R$ 10,00") }
+                Button(onClick = onRefresh, enabled = !busy) {
+                    Text(if (state.isRefreshing) "Syncing…" else "Sync")
+                }
+                Button(onClick = onPay, enabled = !busy && !isBlocked) {
+                    Text(if (state.isPaying) "Paying…" else "Pay R$ 10,00")
+                }
+            }
+            if (isBlocked) {
+                Text("Payments disabled while account is blocked.", style = MaterialTheme.typography.bodySmall)
             }
         }
 
         Text("Statement", style = MaterialTheme.typography.titleMedium)
+        if (state.transactions.isEmpty() && !state.isLoading) {
+            Text("No transactions yet.", style = MaterialTheme.typography.bodySmall)
+        }
         LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             items(state.transactions) { tx ->
                 Row(

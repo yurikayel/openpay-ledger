@@ -1,5 +1,7 @@
 package com.openpay.ledger.presentation
 
+import com.openpay.ledger.data.remote.OpenPayApi
+import com.openpay.ledger.domain.model.AccountStatus
 import com.openpay.ledger.domain.model.PaymentRequest
 import com.openpay.ledger.domain.repository.AccountRepository
 import com.openpay.ledger.domain.repository.PaymentRepository
@@ -7,6 +9,7 @@ import com.openpay.ledger.domain.repository.StatementRepository
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -17,6 +20,7 @@ import me.tatarka.inject.annotations.Inject
 import kotlin.random.Random
 
 class HomeViewModel @Inject constructor(
+    private val api: OpenPayApi,
     private val accounts: AccountRepository,
     private val statements: StatementRepository,
     private val payments: PaymentRepository,
@@ -35,21 +39,26 @@ class HomeViewModel @Inject constructor(
     fun refresh() {
         val id = accountId ?: return
         scope.launch {
-            _uiState.update { it.copy(isLoading = true, error = null) }
+            _uiState.update { it.copy(isRefreshing = true, error = null) }
             runCatching {
                 accounts.refreshAccount(id)
                 statements.refreshStatement(id)
             }.onFailure { e ->
                 _uiState.update { it.copy(error = e.message ?: "Sync failed") }
             }
-            _uiState.update { it.copy(isLoading = false) }
+            _uiState.update { it.copy(isRefreshing = false) }
         }
     }
 
     fun payDemo(amountCents: Long = 1000L) {
         val id = accountId ?: return
+        val status = _uiState.value.account?.status
+        if (status == AccountStatus.BLOCKED) {
+            _uiState.update { it.copy(error = "Account is blocked") }
+            return
+        }
         scope.launch {
-            _uiState.update { it.copy(isLoading = true, error = null) }
+            _uiState.update { it.copy(isPaying = true, error = null) }
             runCatching {
                 payments.sendPayment(
                     PaymentRequest(
@@ -62,14 +71,18 @@ class HomeViewModel @Inject constructor(
             }.onFailure { e ->
                 _uiState.update { it.copy(error = e.message ?: "Payment failed") }
             }
-            _uiState.update { it.copy(isLoading = false) }
+            _uiState.update { it.copy(isPaying = false) }
         }
+    }
+
+    fun onCleared() {
+        scope.cancel()
     }
 
     private suspend fun bootstrap() {
         _uiState.update { it.copy(isLoading = true) }
         runCatching {
-            val id = DemoAccountProvider.resolveAccountId()
+            val id = api.listAccounts().firstOrNull()?.id ?: error("No demo account in database")
             accountId = id
             accounts.refreshAccount(id)
             statements.refreshStatement(id)
@@ -77,14 +90,16 @@ class HomeViewModel @Inject constructor(
                 accounts.observeAccount(id),
                 statements.observeStatement(id),
             ) { account, txs ->
-                HomeUiState(
-                    account = account,
-                    transactions = txs,
-                    isLoading = false,
-                    error = null,
-                )
-            }.collect { state ->
-                _uiState.value = state
+                account to txs
+            }.collect { (account, txs) ->
+                _uiState.update {
+                    it.copy(
+                        account = account,
+                        transactions = txs,
+                        isLoading = false,
+                        error = null,
+                    )
+                }
             }
         }.onFailure { e ->
             _uiState.update { it.copy(isLoading = false, error = e.message ?: "Bootstrap failed") }
@@ -95,6 +110,8 @@ class HomeViewModel @Inject constructor(
 data class HomeUiState(
     val account: com.openpay.ledger.domain.model.Account? = null,
     val transactions: List<com.openpay.ledger.domain.model.Transaction> = emptyList(),
-    val isLoading: Boolean = false,
+    val isLoading: Boolean = true,
+    val isRefreshing: Boolean = false,
+    val isPaying: Boolean = false,
     val error: String? = null,
 )

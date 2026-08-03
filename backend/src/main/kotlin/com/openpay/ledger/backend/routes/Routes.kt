@@ -43,7 +43,8 @@ fun Route.configureAccountRoutes() {
     patch("/api/v1/accounts/{id}/status") {
         val id = call.parameters["id"] ?: return@patch call.respond(HttpStatusCode.BadRequest)
         val body = call.receive<BlockAccountRequest>()
-        accounts.setBlocked(UUID.fromString(id), body.blocked, actor = "admin")
+        val updated = accounts.setBlocked(UUID.fromString(id), body.blocked, actor = "admin")
+        if (!updated) return@patch call.respond(HttpStatusCode.NotFound, mapOf("error" to "Account not found"))
         call.respond(HttpStatusCode.NoContent)
     }
     get("/api/v1/audit") {

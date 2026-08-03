@@ -7,7 +7,13 @@ import com.openpay.ledger.ui.OpenPayApp
 
 fun main() = application {
     val component = createAppComponent()
-    Window(onCloseRequest = ::exitApplication, title = "OpenPay Ledger") {
+    Window(
+        onCloseRequest = {
+            component.homeViewModel.onCleared()
+            exitApplication()
+        },
+        title = "OpenPay Ledger",
+    ) {
         OpenPayApp(component.homeViewModel)
     }
 }

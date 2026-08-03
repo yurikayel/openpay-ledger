@@ -12,9 +12,6 @@ import com.openpay.ledger.domain.repository.StatementRepository
 import com.openpay.ledger.presentation.HomeViewModel
 import io.ktor.client.HttpClient
 import io.ktor.client.plugins.contentnegotiation.ContentNegotiation
-import io.ktor.client.plugins.logging.LogLevel
-import io.ktor.client.plugins.logging.Logger
-import io.ktor.client.plugins.logging.Logging
 import io.ktor.serialization.kotlinx.json.json
 import kotlinx.serialization.json.Json
 import me.tatarka.inject.annotations.Component
@@ -38,12 +35,6 @@ abstract class SharedAppComponent {
     fun provideHttpClient(json: Json, engine: KtorEngineProvider): HttpClient =
         HttpClient(engine.create()) {
             install(ContentNegotiation) { json(json) }
-            install(Logging) {
-                logger = object : Logger {
-                    override fun log(message: String) = println(message)
-                }
-                level = LogLevel.INFO
-            }
         }
 
     @Provides

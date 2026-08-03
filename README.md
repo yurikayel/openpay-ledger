@@ -51,7 +51,14 @@ flowchart LR
 - **Clients:** Compose Multiplatform, kotlin-inject, Room (Android + Desktop), Ktor Client
 - **Server:** Ktor, kotlinx.serialization, Exposed, PostgreSQL 16
 - **Admin:** Angular (standalone components), calls REST API
-- **Ops:** Docker Compose for Postgres, GitHub Actions (planned)
+- **Ops:** Docker Compose for Postgres, GitHub Actions CI
+
+## Prerequisites
+
+- **JDK 21** (Gradle + backend)
+- **Android SDK** (for `androidApp`; set `sdk.dir` in `local.properties`)
+- **Node.js 20+** (for `admin`)
+- **Docker** (for PostgreSQL)
 
 ## Quick start
 
@@ -64,39 +71,61 @@ docker compose up -d
 ### 2. API
 
 ```bash
+# Windows
+.\gradlew.bat :backend:run
+
+# macOS / Linux
 ./gradlew :backend:run
-# http://localhost:8080/health
 ```
+
+Health: http://localhost:8080/health
 
 ### 3. Android
 
 ```bash
-./gradlew :androidApp:installDebug
-# Emulator: API base URL 10.0.2.2:8080 (see shared NetworkConfig)
+.\gradlew.bat :androidApp:installDebug
 ```
+
+- **Emulator:** API base URL `http://10.0.2.2:8080` (`shared/.../ApiConfig.android.kt`)
+- **Physical device:** use `adb reverse tcp:8080 tcp:8080` or change the Android API config
 
 ### 4. Desktop
 
 ```bash
-./gradlew :desktopApp:run
+.\gradlew.bat :desktopApp:run
 ```
 
-### 5. Admin
+API base URL: `http://localhost:8080`
+
+### 5. Web (Wasm)
+
+```bash
+.\gradlew.bat :webApp:wasmJsBrowserDevelopmentRun
+```
+
+API base URL: `http://localhost:8080` — CORS allows common local dev ports.
+
+### 6. Admin
 
 ```bash
 cd admin && npm install && npm start
-# http://localhost:4200
 ```
+
+http://localhost:4200 — API URL in `admin/src/environments/`
 
 ## API (MVP)
 
 | Method | Path | Description |
 |--------|------|-------------|
 | GET | `/health` | Liveness |
-| GET | `/api/v1/accounts` | List accounts (admin) |
+| GET | `/api/v1/accounts` | List accounts |
 | GET | `/api/v1/accounts/{id}` | Account + balance |
-| GET | `/api/v1/accounts/{id}/statement` | Paginated transactions |
+| GET | `/api/v1/accounts/{id}/statement` | Transaction list (newest first) |
 | POST | `/api/v1/payments` | Idempotent debit (`Idempotency-Key` header) |
+| PATCH | `/api/v1/accounts/{id}/status` | Block / unblock account |
+| GET | `/api/v1/audit` | Audit trail |
+
+Payment errors return **400** with JSON `{ "error": "..." }` for blocked accounts, insufficient funds, or missing accounts.
 
 ## Senior competencies exercised
 
@@ -113,4 +142,4 @@ cd admin && npm install && npm start
 
 ## License
 
-MIT
+MIT — see [LICENSE](./LICENSE).

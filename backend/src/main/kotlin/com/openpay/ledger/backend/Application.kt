@@ -6,6 +6,7 @@ import com.openpay.ledger.backend.routes.configureHealthRoutes
 import com.openpay.ledger.backend.routes.configurePaymentRoutes
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpMethod
+import io.ktor.http.HttpStatusCode
 import io.ktor.serialization.kotlinx.json.json
 import io.ktor.server.application.Application
 import io.ktor.server.application.install
@@ -14,9 +15,13 @@ import io.ktor.server.netty.Netty
 import io.ktor.server.plugins.contentnegotiation.ContentNegotiation
 import io.ktor.server.plugins.cors.routing.CORS
 import io.ktor.server.plugins.statuspages.StatusPages
-import io.ktor.server.response.respondText
+import io.ktor.server.response.respond
 import io.ktor.server.routing.routing
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+
+@Serializable
+data class ApiError(val error: String)
 
 fun main() {
     DatabaseFactory.init()
@@ -30,20 +35,23 @@ fun Application.module() {
         json(Json { ignoreUnknownKeys = true; isLenient = true })
     }
     install(CORS) {
-        allowHost("localhost:4200", schemes = listOf("http"))
-        allowHost("127.0.0.1:4200", schemes = listOf("http"))
+        listOf(4200, 8080, 8081, 8082, 3000, 5173).forEach { port ->
+            allowHost("localhost:$port", schemes = listOf("http"))
+            allowHost("127.0.0.1:$port", schemes = listOf("http"))
+        }
         allowHeader(HttpHeaders.ContentType)
         allowHeader("Idempotency-Key")
         allowMethod(HttpMethod.Get)
         allowMethod(HttpMethod.Post)
         allowMethod(HttpMethod.Patch)
+        allowMethod(HttpMethod.Options)
     }
     install(StatusPages) {
         exception<IllegalArgumentException> { call, cause ->
-            call.respondText(cause.message ?: "Bad request", status = io.ktor.http.HttpStatusCode.BadRequest)
+            call.respond(HttpStatusCode.BadRequest, ApiError(cause.message ?: "Bad request"))
         }
         exception<Throwable> { call, cause ->
-            call.respondText(cause.message ?: "Error", status = io.ktor.http.HttpStatusCode.InternalServerError)
+            call.respond(HttpStatusCode.InternalServerError, ApiError("Internal server error"))
         }
     }
     routing {

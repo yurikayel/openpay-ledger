@@ -15,4 +15,9 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         setContent { OpenPayApp(component.homeViewModel) }
     }
+
+    override fun onDestroy() {
+        component.homeViewModel.onCleared()
+        super.onDestroy()
+    }
 }

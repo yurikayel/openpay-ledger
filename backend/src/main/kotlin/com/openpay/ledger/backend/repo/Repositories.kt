@@ -44,12 +44,13 @@ class AccountRepository {
         }
     }
 
-    fun setBlocked(id: UUID, blocked: Boolean, actor: String) = transaction {
+    fun setBlocked(id: UUID, blocked: Boolean, actor: String): Boolean = transaction {
         val status = if (blocked) "BLOCKED" else "ACTIVE"
-        AccountsTable.update({ AccountsTable.id eq id }) {
+        val updated = AccountsTable.update({ AccountsTable.id eq id }) {
             it[AccountsTable.status] = status
             it[updatedAt] = OffsetDateTime.now()
         }
+        if (updated == 0) return@transaction false
         AuditEventsTable.insert {
             it[AuditEventsTable.id] = UUID.randomUUID()
             it[AuditEventsTable.actor] = actor
@@ -58,6 +59,7 @@ class AccountRepository {
             it[AuditEventsTable.entityId] = id
             it[AuditEventsTable.createdAt] = OffsetDateTime.now()
         }
+        true
     }
 }
 
@@ -98,9 +100,13 @@ class PaymentRepository {
 
         val accountId = UUID.fromString(request.accountId)
         val account = AccountsTable.selectAll().where { AccountsTable.id eq accountId }.firstOrNull()
-            ?: error("Account not found")
-        if (account[AccountsTable.status] != "ACTIVE") error("Account blocked")
-        if (account[AccountsTable.balance] < request.amountCents) error("Insufficient funds")
+            ?: throw IllegalArgumentException("Account not found")
+        if (account[AccountsTable.status] != "ACTIVE") {
+            throw IllegalArgumentException("Account blocked")
+        }
+        if (account[AccountsTable.balance] < request.amountCents) {
+            throw IllegalArgumentException("Insufficient funds")
+        }
 
         val newBalance = account[AccountsTable.balance] - request.amountCents
         AccountsTable.update({ AccountsTable.id eq accountId }) {
