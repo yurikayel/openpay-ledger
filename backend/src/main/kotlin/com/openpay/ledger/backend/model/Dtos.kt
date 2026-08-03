@@ -1,0 +1,50 @@
+package com.openpay.ledger.backend.model
+
+import kotlinx.serialization.Serializable
+
+@Serializable
+data class AccountDto(
+    val id: String,
+    val ownerName: String,
+    val email: String,
+    val balanceCents: Long,
+    val currency: String,
+    val status: String,
+)
+
+@Serializable
+data class TransactionDto(
+    val id: String,
+    val accountId: String,
+    val type: String,
+    val amountCents: Long,
+    val counterparty: String? = null,
+    val createdAtIso: String,
+)
+
+@Serializable
+data class PaymentRequestDto(
+    val accountId: String,
+    val amountCents: Long,
+    val counterparty: String,
+    val idempotencyKey: String,
+)
+
+@Serializable
+data class PaymentResultDto(
+    val transactionId: String,
+    val newBalanceCents: Long,
+)
+
+@Serializable
+data class AuditEventDto(
+    val id: String,
+    val actor: String,
+    val action: String,
+    val entityType: String,
+    val entityId: String?,
+    val createdAtIso: String,
+)
+
+@Serializable
+data class BlockAccountRequest(val blocked: Boolean)

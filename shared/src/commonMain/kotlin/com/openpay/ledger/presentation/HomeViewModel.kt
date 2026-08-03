@@ -1,0 +1,100 @@
+package com.openpay.ledger.presentation
+
+import com.openpay.ledger.domain.model.PaymentRequest
+import com.openpay.ledger.domain.repository.AccountRepository
+import com.openpay.ledger.domain.repository.PaymentRepository
+import com.openpay.ledger.domain.repository.StatementRepository
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import me.tatarka.inject.annotations.Inject
+import kotlin.random.Random
+
+class HomeViewModel @Inject constructor(
+    private val accounts: AccountRepository,
+    private val statements: StatementRepository,
+    private val payments: PaymentRepository,
+) {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+
+    private val _uiState = MutableStateFlow(HomeUiState())
+    val uiState: StateFlow<HomeUiState> = _uiState.asStateFlow()
+
+    private var accountId: String? = null
+
+    init {
+        scope.launch { bootstrap() }
+    }
+
+    fun refresh() {
+        val id = accountId ?: return
+        scope.launch {
+            _uiState.update { it.copy(isLoading = true, error = null) }
+            runCatching {
+                accounts.refreshAccount(id)
+                statements.refreshStatement(id)
+            }.onFailure { e ->
+                _uiState.update { it.copy(error = e.message ?: "Sync failed") }
+            }
+            _uiState.update { it.copy(isLoading = false) }
+        }
+    }
+
+    fun payDemo(amountCents: Long = 1000L) {
+        val id = accountId ?: return
+        scope.launch {
+            _uiState.update { it.copy(isLoading = true, error = null) }
+            runCatching {
+                payments.sendPayment(
+                    PaymentRequest(
+                        accountId = id,
+                        amountCents = amountCents,
+                        counterparty = "Demo Merchant",
+                        idempotencyKey = "demo-${Random.nextLong()}",
+                    ),
+                )
+            }.onFailure { e ->
+                _uiState.update { it.copy(error = e.message ?: "Payment failed") }
+            }
+            _uiState.update { it.copy(isLoading = false) }
+        }
+    }
+
+    private suspend fun bootstrap() {
+        _uiState.update { it.copy(isLoading = true) }
+        runCatching {
+            val id = DemoAccountProvider.resolveAccountId()
+            accountId = id
+            accounts.refreshAccount(id)
+            statements.refreshStatement(id)
+            combine(
+                accounts.observeAccount(id),
+                statements.observeStatement(id),
+            ) { account, txs ->
+                HomeUiState(
+                    account = account,
+                    transactions = txs,
+                    isLoading = false,
+                    error = null,
+                )
+            }.collect { state ->
+                _uiState.value = state
+            }
+        }.onFailure { e ->
+            _uiState.update { it.copy(isLoading = false, error = e.message ?: "Bootstrap failed") }
+        }
+    }
+}
+
+data class HomeUiState(
+    val account: com.openpay.ledger.domain.model.Account? = null,
+    val transactions: List<com.openpay.ledger.domain.model.Transaction> = emptyList(),
+    val isLoading: Boolean = false,
+    val error: String? = null,
+)
