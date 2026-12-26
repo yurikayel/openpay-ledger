@@ -24,8 +24,8 @@ jobs:
       - name: Compile backend
         run: ./gradlew :backend:compileKotlin :backend:test --no-daemon
 
-      - name: Compile shared (desktop + Android)
-        run: ./gradlew :shared:compileKotlinDesktop :shared:compileDebugKotlinAndroid --no-daemon
+      - name: Compile and test shared (desktop + Android)
+        run: ./gradlew :shared:compileKotlinDesktop :shared:desktopTest :shared:compileDebugKotlinAndroid --no-daemon
 
       - name: Set up Node
         uses: actions/setup-node@v4

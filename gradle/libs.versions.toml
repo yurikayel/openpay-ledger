@@ -15,6 +15,7 @@ exposed = "0.57.0"
 postgresql = "42.7.4"
 hikaricp = "6.2.1"
 logback = "1.5.12"
+h2 = "2.3.232"
 junit = "4.13.2"
 
 minSdk = "24"
@@ -63,6 +64,7 @@ exposed-java-time = { group = "org.jetbrains.exposed", name = "exposed-java-time
 postgresql = { group = "org.postgresql", name = "postgresql", version.ref = "postgresql" }
 hikaricp = { group = "com.zaxxer", name = "HikariCP", version.ref = "hikaricp" }
 logback-classic = { group = "ch.qos.logback", name = "logback-classic", version.ref = "logback" }
+h2 = { group = "com.h2database", name = "h2", version.ref = "h2" }
 
 junit = { module = "junit:junit", version.ref = "junit" }
 

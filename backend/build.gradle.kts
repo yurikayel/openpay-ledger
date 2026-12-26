@@ -26,6 +26,7 @@ dependencies {
     implementation(libs.kotlinx.datetime)
 
     testImplementation(kotlin("test"))
+    testImplementation(libs.h2)
 }
 
 kotlin {

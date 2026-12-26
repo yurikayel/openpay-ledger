@@ -37,3 +37,19 @@ object AuditEventsTable : Table("audit_events") {
     val createdAt = timestampWithTimeZone("created_at")
     override val primaryKey = PrimaryKey(id)
 }
+
+object OutboxEventsTable : Table("outbox_events") {
+    val id = uuid("id")
+    val aggregateType = text("aggregate_type")
+    val aggregateId = uuid("aggregate_id")
+    val eventType = text("event_type")
+    val payload = text("payload")
+    val status = text("status")
+    val attempts = integer("attempts")
+    val maxAttempts = integer("max_attempts")
+    val nextAttemptAt = timestampWithTimeZone("next_attempt_at")
+    val lastError = text("last_error").nullable()
+    val createdAt = timestampWithTimeZone("created_at")
+    val updatedAt = timestampWithTimeZone("updated_at")
+    override val primaryKey = PrimaryKey(id)
+}

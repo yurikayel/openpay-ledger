@@ -48,3 +48,37 @@ data class AuditEventDto(
 
 @Serializable
 data class BlockAccountRequest(val blocked: Boolean)
+
+@Serializable
+enum class OutboxEventStatus {
+    PENDING,
+    SENT,
+    FAILED,
+    DEAD_LETTER,
+}
+
+@Serializable
+data class OutboxEventDto(
+    val id: String,
+    val aggregateType: String,
+    val aggregateId: String,
+    val eventType: String,
+    val payload: String,
+    val status: OutboxEventStatus,
+    val attempts: Int,
+    val maxAttempts: Int,
+    val nextAttemptAtIso: String,
+    val lastError: String? = null,
+    val createdAtIso: String,
+)
+
+@Serializable
+data class PaymentCompletedPayload(
+    val transactionId: String,
+    val accountId: String,
+    val amountCents: Long,
+    val counterparty: String,
+    val idempotencyKey: String,
+    val newBalanceCents: Long,
+    val occurredAtIso: String,
+)
