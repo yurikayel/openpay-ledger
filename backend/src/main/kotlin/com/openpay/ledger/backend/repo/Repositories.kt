@@ -5,9 +5,11 @@ import com.openpay.ledger.backend.db.AuditEventsTable
 import com.openpay.ledger.backend.db.TransactionsTable
 import com.openpay.ledger.backend.model.AccountDto
 import com.openpay.ledger.backend.model.AuditEventDto
+import com.openpay.ledger.backend.model.PaymentCompletedPayload
 import com.openpay.ledger.backend.model.PaymentRequestDto
 import com.openpay.ledger.backend.model.PaymentResultDto
 import com.openpay.ledger.backend.model.TransactionDto
+import kotlinx.serialization.json.Json
 import org.jetbrains.exposed.sql.SortOrder
 import org.jetbrains.exposed.sql.insert
 import org.jetbrains.exposed.sql.selectAll
@@ -82,38 +84,59 @@ class StatementRepository {
     }
 }
 
-class PaymentRepository {
+class PaymentRepository(
+    private val outbox: OutboxRepository = OutboxRepository(),
+) {
     fun pay(request: PaymentRequestDto, headerKey: String?): PaymentResultDto = transaction {
         val key = headerKey ?: request.idempotencyKey
+        val accountId = UUID.fromString(request.accountId)
+        findExistingPayment(key, accountId)?.let { return@transaction it }
+
+        val now = OffsetDateTime.now()
+        val newBalance = debitAccount(accountId, request.amountCents, now)
+        val txId = insertDebitTransaction(accountId, request, key, now)
+        enqueuePaymentOutbox(txId, request, key, newBalance, now)
+
+        PaymentResultDto(transactionId = txId.toString(), newBalanceCents = newBalance)
+    }
+
+    private fun findExistingPayment(key: String, accountId: UUID): PaymentResultDto? {
         val existing = TransactionsTable
             .selectAll()
             .where { TransactionsTable.idempotencyKey eq key }
-            .firstOrNull()
-        if (existing != null) {
-            val accountId = UUID.fromString(request.accountId)
-            val balance = AccountsTable.selectAll().where { AccountsTable.id eq accountId }.first()[AccountsTable.balance]
-            return@transaction PaymentResultDto(
-                transactionId = existing[TransactionsTable.id].toString(),
-                newBalanceCents = balance,
-            )
-        }
+            .firstOrNull() ?: return null
+        val balance = AccountsTable.selectAll()
+            .where { AccountsTable.id eq accountId }
+            .first()[AccountsTable.balance]
+        return PaymentResultDto(
+            transactionId = existing[TransactionsTable.id].toString(),
+            newBalanceCents = balance,
+        )
+    }
 
-        val accountId = UUID.fromString(request.accountId)
+    private fun debitAccount(accountId: UUID, amountCents: Long, now: OffsetDateTime): Long {
         val account = AccountsTable.selectAll().where { AccountsTable.id eq accountId }.firstOrNull()
             ?: throw IllegalArgumentException("Account not found")
         if (account[AccountsTable.status] != "ACTIVE") {
             throw IllegalArgumentException("Account blocked")
         }
-        if (account[AccountsTable.balance] < request.amountCents) {
+        if (account[AccountsTable.balance] < amountCents) {
             throw IllegalArgumentException("Insufficient funds")
         }
-
-        val newBalance = account[AccountsTable.balance] - request.amountCents
+        val newBalance = account[AccountsTable.balance] - amountCents
         AccountsTable.update({ AccountsTable.id eq accountId }) {
             it[balance] = newBalance
-            it[updatedAt] = OffsetDateTime.now()
+            it[updatedAt] = now
         }
+        return newBalance
+    }
 
+    private fun insertDebitTransaction(
+        accountId: UUID,
+        request: PaymentRequestDto,
+        key: String,
+        now: OffsetDateTime,
+    ): UUID {
         val txId = UUID.randomUUID()
         TransactionsTable.insert {
             it[id] = txId
@@ -123,10 +146,34 @@ class PaymentRepository {
             it[counterparty] = request.counterparty
             it[idempotencyKey] = key
             it[status] = "COMPLETED"
-            it[createdAt] = OffsetDateTime.now()
+            it[createdAt] = now
         }
+        return txId
+    }
 
-        PaymentResultDto(transactionId = txId.toString(), newBalanceCents = newBalance)
+    private fun enqueuePaymentOutbox(
+        txId: UUID,
+        request: PaymentRequestDto,
+        key: String,
+        newBalance: Long,
+        now: OffsetDateTime,
+    ) {
+        val eventPayload = PaymentCompletedPayload(
+            transactionId = txId.toString(),
+            accountId = request.accountId,
+            amountCents = request.amountCents,
+            counterparty = request.counterparty,
+            idempotencyKey = key,
+            newBalanceCents = newBalance,
+            occurredAtIso = now.format(DateTimeFormatter.ISO_OFFSET_DATE_TIME),
+        )
+        val draft = OutboxDraft(
+            aggregateType = "payment",
+            aggregateId = txId,
+            eventType = "payment.completed",
+            payload = Json.encodeToString(PaymentCompletedPayload.serializer(), eventPayload),
+        )
+        outbox.enqueueInTransaction(draft, now)
     }
 }
 
