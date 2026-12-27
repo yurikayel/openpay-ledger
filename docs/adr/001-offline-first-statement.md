@@ -6,7 +6,7 @@ Accepted
 
 ## Context
 
-Wallet users expect instant statement access. Banking apps cannot block the UI on network round-trips. The portfolio must demonstrate senior mobile architecture (Globant SDK / Itaú-grade UX patterns) without proprietary code.
+Wallet users expect instant statement access. Banking apps cannot block the UI on network round-trips. The app should demonstrate resilient offline-first mobile architecture without proprietary code.
 
 ## Decision
 
@@ -17,6 +17,6 @@ Wallet users expect instant statement access. Banking apps cannot block the UI o
 
 ## Consequences
 
-- Positive: fast UI, testable repository, works on flaky networks (Atlantic Solutions / POS heritage).
+- Positive: fast UI, testable repository, works on flaky mobile and POS networks.
 - Negative: Web (Wasm) target skips Room in MVP; uses network-only path.
 - Trade-off: eventual consistency acceptable for read model; payments always confirmed by server response.

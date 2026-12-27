@@ -11,13 +11,18 @@ import com.openpay.ledger.backend.model.PaymentResultDto
 import com.openpay.ledger.backend.model.TransactionDto
 import kotlinx.serialization.json.Json
 import org.jetbrains.exposed.sql.SortOrder
+import org.jetbrains.exposed.sql.SqlExpressionBuilder.minus
+import org.jetbrains.exposed.sql.and
 import org.jetbrains.exposed.sql.insert
 import org.jetbrains.exposed.sql.selectAll
 import org.jetbrains.exposed.sql.transactions.transaction
 import org.jetbrains.exposed.sql.update
+import java.sql.SQLException
 import java.time.OffsetDateTime
 import java.time.format.DateTimeFormatter
 import java.util.UUID
+
+class IdempotencyConflictException(message: String) : RuntimeException(message)
 
 class AccountRepository {
     fun list(): List<AccountDto> = transaction {
@@ -87,10 +92,34 @@ class StatementRepository {
 class PaymentRepository(
     private val outbox: OutboxRepository = OutboxRepository(),
 ) {
-    fun pay(request: PaymentRequestDto, headerKey: String?): PaymentResultDto = transaction {
-        val key = headerKey ?: request.idempotencyKey
+    private companion object {
+        const val INSUFFICIENT_FUNDS = "Insufficient funds"
+        const val UNIQUE_VIOLATION_SQL_STATE = "23505"
+    }
+
+    fun pay(request: PaymentRequestDto, headerKey: String?): PaymentResultDto {
+        require(request.amountCents > 0) { "amountCents must be positive" }
+        val key = headerKey?.takeIf { it.isNotBlank() } ?: request.idempotencyKey
+        require(key.isNotBlank()) { "idempotencyKey must not be blank" }
         val accountId = UUID.fromString(request.accountId)
-        findExistingPayment(key, accountId)?.let { return@transaction it }
+
+        return try {
+            executePayment(accountId, request, key)
+        } catch (ex: Throwable) {
+            if (isUniqueConstraintViolation(ex) || ex.message == INSUFFICIENT_FUNDS) {
+                transaction { findExistingPayment(key, accountId, request.amountCents) }
+                    ?.let { return it }
+            }
+            throw ex
+        }
+    }
+
+    private fun executePayment(
+        accountId: UUID,
+        request: PaymentRequestDto,
+        key: String,
+    ): PaymentResultDto = transaction {
+        findExistingPayment(key, accountId, request.amountCents)?.let { return@transaction it }
 
         val now = OffsetDateTime.now()
         val newBalance = debitAccount(accountId, request.amountCents, now)
@@ -100,11 +129,18 @@ class PaymentRepository(
         PaymentResultDto(transactionId = txId.toString(), newBalanceCents = newBalance)
     }
 
-    private fun findExistingPayment(key: String, accountId: UUID): PaymentResultDto? {
+    private fun findExistingPayment(key: String, accountId: UUID, amountCents: Long): PaymentResultDto? {
         val existing = TransactionsTable
             .selectAll()
             .where { TransactionsTable.idempotencyKey eq key }
             .firstOrNull() ?: return null
+        val existingAccountId = existing[TransactionsTable.accountId]
+        val existingAmount = existing[TransactionsTable.amount]
+        if (existingAccountId != accountId || existingAmount != amountCents) {
+            throw IdempotencyConflictException(
+                "Idempotency key '$key' already used with different payment parameters",
+            )
+        }
         val balance = AccountsTable.selectAll()
             .where { AccountsTable.id eq accountId }
             .first()[AccountsTable.balance]
@@ -115,20 +151,36 @@ class PaymentRepository(
     }
 
     private fun debitAccount(accountId: UUID, amountCents: Long, now: OffsetDateTime): Long {
-        val account = AccountsTable.selectAll().where { AccountsTable.id eq accountId }.firstOrNull()
-            ?: throw IllegalArgumentException("Account not found")
-        if (account[AccountsTable.status] != "ACTIVE") {
-            throw IllegalArgumentException("Account blocked")
-        }
-        if (account[AccountsTable.balance] < amountCents) {
-            throw IllegalArgumentException("Insufficient funds")
-        }
-        val newBalance = account[AccountsTable.balance] - amountCents
-        AccountsTable.update({ AccountsTable.id eq accountId }) {
-            it[balance] = newBalance
+        val updated = AccountsTable.update({
+            (AccountsTable.id eq accountId) and
+                (AccountsTable.status eq "ACTIVE") and
+                (AccountsTable.balance greaterEq amountCents)
+        }) {
+            it[balance] = AccountsTable.balance - amountCents
             it[updatedAt] = now
         }
-        return newBalance
+        if (updated == 0) {
+            val account = AccountsTable.selectAll().where { AccountsTable.id eq accountId }.firstOrNull()
+                ?: throw IllegalArgumentException("Account not found")
+            if (account[AccountsTable.status] != "ACTIVE") {
+                throw IllegalArgumentException("Account blocked")
+            }
+            throw IllegalArgumentException(INSUFFICIENT_FUNDS)
+        }
+        return AccountsTable.selectAll()
+            .where { AccountsTable.id eq accountId }
+            .first()[AccountsTable.balance]
+    }
+
+    private fun isUniqueConstraintViolation(error: Throwable): Boolean {
+        var current: Throwable? = error
+        while (current != null) {
+            if (current is SQLException && (current.sqlState == UNIQUE_VIOLATION_SQL_STATE || current.errorCode == 23505)) {
+                return true
+            }
+            current = current.cause
+        }
+        return false
     }
 
     private fun insertDebitTransaction(

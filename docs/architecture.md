@@ -39,7 +39,7 @@ di/             kotlin-inject components (expect/actual engines)
 | Desktop JVM | Yes | Same schema as Android |
 | Wasm Web | No (MVP) | Remote-only; Room when KMP web support matures |
 
-## Security (portfolio scope)
+## Security (current scope)
 
 - No real PCI data; demo credentials only
 - CORS restricted to localhost in dev

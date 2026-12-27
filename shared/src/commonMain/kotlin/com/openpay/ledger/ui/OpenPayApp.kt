@@ -46,7 +46,7 @@ fun HomeScreen(
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Text("OpenPay Ledger", style = MaterialTheme.typography.headlineMedium)
-        Text("Senior portfolio — KMP · Room · Ktor · PostgreSQL", style = MaterialTheme.typography.bodySmall)
+        Text("KMP · Room · Ktor · PostgreSQL", style = MaterialTheme.typography.bodySmall)
 
         when {
             state.isLoading && state.account == null -> {

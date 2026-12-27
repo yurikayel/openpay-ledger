@@ -55,6 +55,14 @@ class OutboxRepository {
     fun enqueue(draft: OutboxDraft, now: OffsetDateTime = OffsetDateTime.now()): UUID =
         transaction { enqueueInTransaction(draft, now) }
 
+    /**
+     * Fetches due `PENDING` / `FAILED` rows ordered by `nextAttemptAt` and `createdAt`.
+     *
+     * Note: This query performs an unlocked read suitable for single-worker polling.
+     * For multi-replica workers, claim rows inside a transaction using PostgreSQL
+     * `FOR UPDATE SKIP LOCKED` (with a fallback for H2) or transition them atomically
+     * to an in-flight lease status before dispatching externally.
+     */
     fun fetchPending(now: OffsetDateTime = OffsetDateTime.now(), limit: Int = 50): List<OutboxEventDto> =
         transaction {
             require(limit > 0) { "limit must be positive" }

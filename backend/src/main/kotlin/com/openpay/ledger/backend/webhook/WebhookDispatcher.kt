@@ -22,6 +22,12 @@ fun interface WebhookTransport {
     fun post(event: OutboxEventDto, signatureHeader: String): WebhookDeliveryResult
 }
 
+/**
+ * Polls due outbox rows, signs payloads with HMAC-SHA256, and updates status/DLQ state.
+ *
+ * Wiring status: currently a standalone component exercised via unit tests and not yet
+ * scheduled as a background worker in `Application.kt`.
+ */
 class WebhookDispatcher(
     private val outbox: OutboxRepository,
     private val transport: WebhookTransport,
