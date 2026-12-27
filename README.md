@@ -1,8 +1,13 @@
 # OpenPay Ledger
 
-Senior-grade portfolio monorepo: digital wallet with **KMP Compose** clients, **kotlin-inject**, **Room**, **Ktor**, **PostgreSQL**, and an **Angular** admin backoffice.
+[![CI](https://github.com/yurikayel/openpay-ledger/actions/workflows/ci.yml/badge.svg)](https://github.com/yurikayel/openpay-ledger/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 
-Inspired by banking/SDK experience (high-traffic Android, critical releases, modular architecture) — fictional domain, production-shaped engineering.
+> **Note:** Transactional account balance with atomic conditional debit, idempotency validation, and transactional outbox (double-entry journal planned for v3).
+
+Digital wallet and ledger monorepo with **KMP Compose** clients, **kotlin-inject**, **Room**, **Ktor**, **PostgreSQL**, and an **Angular** admin backoffice.
+
+Fictional domain demonstrating modular client-server architecture, transactional outbox, and idempotent payment processing.
 
 ## Architecture
 
@@ -125,27 +130,27 @@ http://localhost:4200 — API URL in `admin/src/environments/`
 | PATCH | `/api/v1/accounts/{id}/status` | Block / unblock account |
 | GET | `/api/v1/audit` | Audit trail |
 
-Payment errors return **400** with JSON `{ "error": "..." }` for blocked accounts, insufficient funds, or missing accounts.
+Payment errors return JSON `{ "error": "..." }`: **400** for invalid amount (`<= 0`), blank idempotency key, blocked accounts, insufficient funds, or missing accounts; **409 Conflict** when an `Idempotency-Key` is reused with a different `accountId` or `amountCents`.
 
-## Senior competencies exercised
+## Capabilities & Scope
 
 - Clean Architecture + offline-first statement cache (Room)
-- SDK-style module boundaries in `shared`
-- Idempotent payments, audit trail
+- Modular KMP boundaries in `shared`
+- Atomic conditional debit, idempotency validation, audit trail
 - Compile-time DI (kotlin-inject) on all KMP targets
 - Full-stack delivery: mobile + API + admin + infra
 
 ## Architectural Decisions & Trade-offs
 
-- **Transactional Outbox vs. dual-write:** `PaymentRepository.pay` inserts the debit transaction and the `outbox_events` row (`payment.completed`) inside the **same** database transaction. A dual-write to an external webhook/broker inside the HTTP handler risks phantom events on DB rollback or lost events on network timeouts; the outbox trades slightly higher write latency (one extra row insert) for atomic consistency and replayability.
-- **`Idempotency-Key` semantics:** Payments resolve the key from the `Idempotency-Key` header (falling back to the request body's `idempotencyKey`). Repeated calls return the original `transactionId` and current balance without creating a duplicate debit or outbox event. Trade-off: clients must generate a unique key per logical payment intent.
-- **HMAC-SHA256 webhooks & Dead-Letter Queue (DLQ):** `HmacSigner` signs webhook payloads as `sha256=<hex>` and verifies using constant-time `MessageDigest.isEqual` to resist timing attacks. `WebhookDispatcher` applies deterministic jitter-free exponential backoff via `RetryPolicy` (`min(maxDelayMs, baseDelayMs * 2^(attempt - 1))`) so retries are predictable and easy to test; events reaching `maxAttempts` transition to `DEAD_LETTER` to prevent poison-pill head-of-line blocking.
-- **Offline-first KMP store-and-forward queue:** `OfflinePaymentQueue` in `shared/src/commonMain` uses pure Kotlin (`kotlinx.serialization` + `kotlinx.datetime`) so it compiles identically on Android, Desktop, and Wasm without platform storage lock-in. It preserves FIFO order, deduplicates by `idempotencyKey`, supports backoff + DLQ, and exposes `exportJson()`/`importJson()` for host-app persistence.
+- **Transactional Outbox vs. dual-write:** `PaymentRepository.pay` performs an atomic conditional debit (`UPDATE accounts SET balance = balance - ? WHERE id = ? AND status = 'ACTIVE' AND balance >= ?`), inserts the debit transaction, and writes the `outbox_events` row (`payment.completed`) inside the **same** database transaction. A dual-write to an external webhook/broker inside the HTTP handler risks phantom events on DB rollback or lost events on network timeouts; the outbox trades slightly higher write latency (one extra row insert) for atomic consistency and replayability.
+- **`Idempotency-Key` semantics:** Payments resolve the key from the non-blank `Idempotency-Key` header (falling back to the request body's `idempotencyKey`). Replays must match `(accountId, amountCents)` or the API returns `409 Conflict`. On concurrent unique-key races (`SQLState 23505`), the losing transaction rolls back cleanly and re-reads the winning payment. Trade-off: clients must generate a unique key per logical payment intent.
+- **HMAC-SHA256 webhooks & Dead-Letter Queue (DLQ):** `HmacSigner` signs webhook payloads as `sha256=<hex>` and verifies using constant-time `MessageDigest.isEqual` to resist timing attacks. `WebhookDispatcher` applies deterministic jitter-free exponential backoff via `RetryPolicy` (`min(maxDelayMs, baseDelayMs * 2^(attempt - 1))`) and transitions exhausted rows to `DEAD_LETTER`. *Status:* `WebhookDispatcher` is currently a standalone component covered by unit tests and is not yet scheduled as a background worker in `Application.kt`; `OutboxRepository.fetchPending` performs an unlocked read (multi-replica workers will need `FOR UPDATE SKIP LOCKED` or an in-flight lease transition).
+- **Offline-first KMP store-and-forward queue:** `OfflinePaymentQueue` in `shared/src/commonMain` uses pure Kotlin (`kotlinx.serialization` + `kotlinx.datetime`) so it compiles identically on Android, Desktop, and Wasm without platform storage lock-in. It preserves FIFO order, deduplicates by `idempotencyKey`, supports backoff + DLQ, and exposes `exportJson()`/`importJson()` for host-app persistence. *Status:* currently standalone and exercised via `commonTest`; it is not yet wired into `PaymentRepositoryImpl`.
 - **API contract tracking:** Public REST, webhook, and KMP SDK contracts are documented in [docs/public-api-contract.md](./docs/public-api-contract.md) instead of enabling `binary-compatibility-validator` prematurely on a multi-target KMP + Compose + Wasm + Room graph.
 
 ### Load testing with `k6`
 
-A runnable script is provided at `loadtest/k6_ledger.js` targeting `POST /api/v1/payments` with unique `Idempotency-Key` headers (no baseline numbers are bundled; measure against your own environment):
+A runnable script is provided at `loadtest/k6_ledger.js` targeting `POST /api/v1/payments` with unique `Idempotency-Key` headers. Real benchmark results have not been collected yet — run it against your own environment to capture baselines. The script treats HTTP `400` as an expected status so `http_req_failed` does not trip once the demo account balance runs out; seed a higher balance or reset between runs to measure sustained debits:
 
 ```bash
 k6 run -e BASE_URL=http://localhost:8080 -e ACCOUNT_ID=<uuid> -e VUS=10 -e DURATION=30s loadtest/k6_ledger.js

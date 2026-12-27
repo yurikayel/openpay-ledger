@@ -21,7 +21,7 @@ object TransactionsTable : Table("transactions") {
     val type = text("type")
     val amount = long("amount")
     val counterparty = text("counterparty").nullable()
-    val idempotencyKey = text("idempotency_key").nullable()
+    val idempotencyKey = text("idempotency_key").nullable().uniqueIndex("transactions_idempotency_key_key")
     val status = text("status")
     val createdAt = timestampWithTimeZone("created_at")
     override val primaryKey = PrimaryKey(id)

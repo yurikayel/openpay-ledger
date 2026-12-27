@@ -10,7 +10,7 @@ This document records the stable public surface across `backend/` and `shared/` 
 | `GET` | `/api/v1/accounts` | — | Lists accounts (`AccountDto[]`) |
 | `GET` | `/api/v1/accounts/{id}` | — | Single account or `404` |
 | `GET` | `/api/v1/accounts/{id}/statement` | — | Transactions newest first (`TransactionDto[]`) |
-| `POST` | `/api/v1/payments` | `Idempotency-Key` (optional; falls back to body `idempotencyKey`) | Atomic debit + transaction insert + `outbox_events` insert |
+| `POST` | `/api/v1/payments` | `Idempotency-Key` (optional; falls back to body `idempotencyKey`) | Atomic conditional debit (`amountCents > 0`) + transaction insert + `outbox_events` insert; `400` on validation/insufficient funds/blocked/missing account, `409` on idempotency key payload mismatch |
 | `PATCH` | `/api/v1/accounts/{id}/status` | — | Block/unblock account + audit trail |
 | `GET` | `/api/v1/audit` | — | Audit events newest first (`AuditEventDto[]`) |
 

@@ -54,6 +54,9 @@ data class OfflineQueueSnapshot(
  * Pure Kotlin store-and-forward queue for offline payment replay across Android, Desktop, and Wasm.
  * Preserves FIFO order, deduplicates by idempotencyKey, applies deterministic exponential backoff,
  * and transitions exhausted items to DEAD_LETTER.
+ *
+ * Wiring status: currently a standalone reusable component exercised via `commonTest` and not yet
+ * wired into `PaymentRepositoryImpl`.
  */
 class OfflinePaymentQueue(
     private val retryPolicy: OfflineRetryPolicy = OfflineRetryPolicy(),

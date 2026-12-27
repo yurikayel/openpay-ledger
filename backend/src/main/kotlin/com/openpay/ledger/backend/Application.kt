@@ -1,6 +1,7 @@
 package com.openpay.ledger.backend
 
 import com.openpay.ledger.backend.db.DatabaseFactory
+import com.openpay.ledger.backend.repo.IdempotencyConflictException
 import com.openpay.ledger.backend.routes.configureAccountRoutes
 import com.openpay.ledger.backend.routes.configureHealthRoutes
 import com.openpay.ledger.backend.routes.configurePaymentRoutes
@@ -50,7 +51,10 @@ fun Application.module() {
         exception<IllegalArgumentException> { call, cause ->
             call.respond(HttpStatusCode.BadRequest, ApiError(cause.message ?: "Bad request"))
         }
-        exception<Throwable> { call, cause ->
+        exception<IdempotencyConflictException> { call, cause ->
+            call.respond(HttpStatusCode.Conflict, ApiError(cause.message ?: "Idempotency key conflict"))
+        }
+        exception<Throwable> { call, _ ->
             call.respond(HttpStatusCode.InternalServerError, ApiError("Internal server error"))
         }
     }
