@@ -79,11 +79,29 @@ class AccountRepository {
 }
 
 class StatementRepository {
-    fun list(accountId: UUID): List<TransactionDto> = transaction {
+    companion object {
+        const val DEFAULT_LIST_LIMIT = 50
+        const val MAX_LIST_LIMIT = 200
+    }
+
+    fun list(
+        accountId: UUID,
+        limit: Int = DEFAULT_LIST_LIMIT,
+        offset: Long = 0L,
+    ): List<TransactionDto>? = transaction {
+        require(limit in 1..MAX_LIST_LIMIT) { "limit must be between 1 and $MAX_LIST_LIMIT" }
+        require(offset >= 0L) { "offset must be non-negative" }
+        val accountExists = AccountsTable.selectAll()
+            .where { AccountsTable.id eq accountId }
+            .limit(1)
+            .any()
+        if (!accountExists) return@transaction null
         TransactionsTable
             .selectAll()
             .where { TransactionsTable.accountId eq accountId }
-            .orderBy(TransactionsTable.createdAt to SortOrder.DESC)
+            .orderBy(TransactionsTable.createdAt to SortOrder.DESC, TransactionsTable.id to SortOrder.DESC)
+            .limit(limit)
+            .offset(offset)
             .map { row ->
                 TransactionDto(
                     id = row[TransactionsTable.id].toString(),
