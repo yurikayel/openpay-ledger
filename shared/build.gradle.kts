@@ -1,3 +1,4 @@
+import org.jetbrains.kotlin.gradle.ExperimentalKotlinGradlePluginApi
 import org.jetbrains.kotlin.gradle.ExperimentalWasmDsl
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
@@ -28,6 +29,16 @@ kotlin {
         browser()
     }
 
+    @OptIn(ExperimentalKotlinGradlePluginApi::class)
+    applyDefaultHierarchyTemplate {
+        common {
+            group("room") {
+                withAndroidTarget()
+                withJvm()
+            }
+        }
+    }
+
     sourceSets {
         commonMain.dependencies {
             implementation(compose.runtime)
@@ -43,7 +54,11 @@ kotlin {
             implementation(libs.ktor.client.content.negotiation)
             implementation(libs.ktor.client.logging)
             implementation(libs.ktor.serialization.kotlinx.json)
-            implementation(libs.androidx.room.runtime)
+        }
+        val roomMain by getting {
+            dependencies {
+                implementation(libs.androidx.room.runtime)
+            }
         }
         androidMain.dependencies {
             implementation(libs.ktor.client.okhttp)
@@ -82,7 +97,6 @@ android {
 dependencies {
     add("kspAndroid", libs.androidx.room.compiler)
     add("kspDesktop", libs.androidx.room.compiler)
-    add("kspCommonMainMetadata", libs.androidx.room.compiler)
     add("kspAndroid", libs.kotlinInject.compiler)
     add("kspDesktop", libs.kotlinInject.compiler)
     add("kspWasmJs", libs.kotlinInject.compiler)
