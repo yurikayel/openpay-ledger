@@ -57,6 +57,7 @@ flowchart LR
 - **Server:** Ktor, kotlinx.serialization, Exposed, PostgreSQL 16
 - **Admin:** Angular (standalone components), calls REST API
 - **Ops:** Docker Compose for Postgres, GitHub Actions CI
+- **Database tests:** Backend concurrency and idempotency tests run against real **PostgreSQL 16** in CI (`OPENPAY_TEST_JDBC_URL`), defaulting to in-memory H2 locally.
 
 ## Prerequisites
 

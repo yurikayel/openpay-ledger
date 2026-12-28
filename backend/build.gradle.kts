@@ -32,3 +32,10 @@ dependencies {
 kotlin {
     jvmToolchain(21)
 }
+
+tasks.test {
+    testLogging {
+        events("passed", "skipped", "failed")
+        showStandardStreams = true
+    }
+}

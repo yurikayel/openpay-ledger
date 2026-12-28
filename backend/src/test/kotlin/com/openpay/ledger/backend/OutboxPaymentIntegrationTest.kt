@@ -11,8 +11,6 @@ import com.openpay.ledger.backend.repo.OutboxDraft
 import com.openpay.ledger.backend.repo.OutboxRepository
 import com.openpay.ledger.backend.repo.PaymentRepository
 import kotlinx.serialization.json.Json
-import org.jetbrains.exposed.sql.Database
-import org.jetbrains.exposed.sql.SchemaUtils
 import org.jetbrains.exposed.sql.insert
 import org.jetbrains.exposed.sql.selectAll
 import org.jetbrains.exposed.sql.transactions.transaction
@@ -31,13 +29,14 @@ class OutboxPaymentIntegrationTest {
 
     @BeforeTest
     fun setUpDatabase() {
-        val dbName = "openpay_${UUID.randomUUID()}"
-        Database.connect(
-            url = "jdbc:h2:mem:$dbName;MODE=PostgreSQL;DATABASE_TO_LOWER=TRUE;DB_CLOSE_DELAY=-1",
-            driver = "org.h2.Driver",
+        TestDatabase.connectAndReset(
+            "openpay",
+            AccountsTable,
+            TransactionsTable,
+            AuditEventsTable,
+            OutboxEventsTable,
         )
         transaction {
-            SchemaUtils.create(AccountsTable, TransactionsTable, AuditEventsTable, OutboxEventsTable)
             accountId = UUID.randomUUID()
             AccountsTable.insert {
                 it[id] = accountId
