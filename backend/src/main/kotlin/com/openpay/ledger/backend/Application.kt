@@ -2,14 +2,21 @@ package com.openpay.ledger.backend
 
 import com.openpay.ledger.backend.db.DatabaseFactory
 import com.openpay.ledger.backend.repo.IdempotencyConflictException
+import com.openpay.ledger.backend.repo.OutboxRepository
+import com.openpay.ledger.backend.routes.checkDatabaseConnection
 import com.openpay.ledger.backend.routes.configureAccountRoutes
 import com.openpay.ledger.backend.routes.configureHealthRoutes
 import com.openpay.ledger.backend.routes.configurePaymentRoutes
+import com.openpay.ledger.backend.webhook.KtorWebhookTransport
+import com.openpay.ledger.backend.webhook.OutboxWorker
+import com.openpay.ledger.backend.webhook.OutboxWorkerConfig
+import com.openpay.ledger.backend.webhook.WebhookDispatcher
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpMethod
 import io.ktor.http.HttpStatusCode
 import io.ktor.serialization.kotlinx.json.json
 import io.ktor.server.application.Application
+import io.ktor.server.application.ApplicationStopped
 import io.ktor.server.application.install
 import io.ktor.server.engine.embeddedServer
 import io.ktor.server.netty.Netty
@@ -20,18 +27,25 @@ import io.ktor.server.response.respond
 import io.ktor.server.routing.routing
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import org.slf4j.LoggerFactory
 
 @Serializable
 data class ApiError(val error: String)
 
+private val logger = LoggerFactory.getLogger("OpenPayApplication")
+
 fun main() {
     DatabaseFactory.init()
+    val workerConfig = OutboxWorkerConfig.fromEnv()
     embeddedServer(Netty, port = 8080, host = "0.0.0.0") {
-        module()
+        module(outboxWorkerConfig = workerConfig)
     }.start(wait = true)
 }
 
-fun Application.module() {
+fun Application.module(
+    outboxWorkerConfig: OutboxWorkerConfig = OutboxWorkerConfig.fromEnv(),
+    dbHealthCheck: () -> Boolean = ::checkDatabaseConnection,
+) {
     install(ContentNegotiation) {
         json(Json { ignoreUnknownKeys = true; isLenient = true })
     }
@@ -59,8 +73,33 @@ fun Application.module() {
         }
     }
     routing {
-        configureHealthRoutes()
+        configureHealthRoutes(dbHealthCheck = dbHealthCheck)
         configureAccountRoutes()
         configurePaymentRoutes()
+    }
+    wireOutboxWorker(outboxWorkerConfig)
+}
+
+private fun Application.wireOutboxWorker(config: OutboxWorkerConfig) {
+    if (!config.enabled) {
+        logger.info("OutboxWorker disabled (OUTBOX_WORKER_ENABLED != true)")
+        return
+    }
+    val transport = KtorWebhookTransport.create(targetUrl = config.targetUrl)
+    val dispatcher = WebhookDispatcher(
+        outbox = OutboxRepository(),
+        transport = transport,
+        signingSecret = config.signingSecret,
+        leaseSeconds = config.leaseSeconds,
+    )
+    val worker = OutboxWorker(
+        dispatcher = dispatcher,
+        pollIntervalMs = config.pollIntervalMs,
+        batchSize = config.batchSize,
+        onClose = { transport.close() },
+    )
+    worker.start(this)
+    monitor.subscribe(ApplicationStopped) {
+        worker.stop()
     }
 }

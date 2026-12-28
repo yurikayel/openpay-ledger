@@ -1,9 +1,11 @@
 package com.openpay.ledger.backend.routes
 
 import com.openpay.ledger.backend.model.BlockAccountRequest
+import com.openpay.ledger.backend.model.HealthResponseDto
 import com.openpay.ledger.backend.model.PaymentRequestDto
 import com.openpay.ledger.backend.repo.AccountRepository
 import com.openpay.ledger.backend.repo.AuditRepository
+import com.openpay.ledger.backend.repo.LedgerRepository
 import com.openpay.ledger.backend.repo.PaymentRepository
 import com.openpay.ledger.backend.repo.StatementRepository
 import io.ktor.http.HttpStatusCode
@@ -13,16 +15,31 @@ import io.ktor.server.routing.Route
 import io.ktor.server.routing.get
 import io.ktor.server.routing.patch
 import io.ktor.server.routing.post
+import org.jetbrains.exposed.sql.transactions.transaction
 import java.util.UUID
 
 private val accounts = AccountRepository()
 private val statements = StatementRepository()
-private val payments = PaymentRepository()
+private val ledger = LedgerRepository()
+private val payments = PaymentRepository(ledger = ledger)
 private val audit = AuditRepository()
 
-fun Route.configureHealthRoutes() {
+fun checkDatabaseConnection(): Boolean = try {
+    transaction {
+        exec("SELECT 1") { rs -> rs.next() } ?: false
+    }
+} catch (_: Throwable) {
+    false
+}
+
+fun Route.configureHealthRoutes(dbHealthCheck: () -> Boolean = ::checkDatabaseConnection) {
     get("/health") {
-        call.respond(mapOf("status" to "ok"))
+        val dbUp = dbHealthCheck()
+        if (dbUp) {
+            call.respond(HttpStatusCode.OK, HealthResponseDto(status = "ok", database = "up"))
+        } else {
+            call.respond(HttpStatusCode.ServiceUnavailable, HealthResponseDto(status = "degraded", database = "down"))
+        }
     }
 }
 
@@ -39,6 +56,12 @@ fun Route.configureAccountRoutes() {
     get("/api/v1/accounts/{id}/statement") {
         val id = call.parameters["id"] ?: return@get call.respond(HttpStatusCode.BadRequest)
         call.respond(statements.list(UUID.fromString(id)))
+    }
+    get("/api/v1/accounts/{id}/journal") {
+        val id = call.parameters["id"] ?: return@get call.respond(HttpStatusCode.BadRequest)
+        val journal = ledger.getAccountJournal(UUID.fromString(id))
+            ?: return@get call.respond(HttpStatusCode.NotFound, mapOf("error" to "Account not found"))
+        call.respond(journal)
     }
     patch("/api/v1/accounts/{id}/status") {
         val id = call.parameters["id"] ?: return@patch call.respond(HttpStatusCode.BadRequest)

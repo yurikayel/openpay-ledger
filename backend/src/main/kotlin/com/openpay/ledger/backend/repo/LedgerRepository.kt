@@ -1,0 +1,210 @@
+package com.openpay.ledger.backend.repo
+
+import com.openpay.ledger.backend.db.AccountsTable
+import com.openpay.ledger.backend.db.JournalEntriesTable
+import com.openpay.ledger.backend.db.LedgerLinesTable
+import com.openpay.ledger.backend.model.AccountJournalDto
+import com.openpay.ledger.backend.model.JournalEntryDto
+import com.openpay.ledger.backend.model.JournalEntryType
+import com.openpay.ledger.backend.model.LedgerDirection
+import com.openpay.ledger.backend.model.LedgerLineDto
+import org.jetbrains.exposed.sql.ResultRow
+import org.jetbrains.exposed.sql.SortOrder
+import org.jetbrains.exposed.sql.insertIgnore
+import org.jetbrains.exposed.sql.insert
+import org.jetbrains.exposed.sql.selectAll
+import org.jetbrains.exposed.sql.transactions.transaction
+import java.time.OffsetDateTime
+import java.time.format.DateTimeFormatter
+import java.util.UUID
+
+object SystemAccounts {
+    val TREASURY_ID: UUID = UUID.fromString("00000000-0000-0000-0000-000000000001")
+    val MERCHANT_CLEARING_ID: UUID = UUID.fromString("00000000-0000-0000-0000-000000000002")
+    const val TREASURY_NAME = "OpenPay Treasury"
+    const val TREASURY_EMAIL = "treasury@openpay.local"
+    const val MERCHANT_CLEARING_NAME = "OpenPay Merchant Clearing"
+    const val MERCHANT_CLEARING_EMAIL = "clearing@openpay.local"
+}
+
+class UnbalancedJournalException(message: String) : IllegalStateException(message)
+
+data class LedgerLineSpec(
+    val accountId: UUID,
+    val direction: LedgerDirection,
+    val amountCents: Long,
+)
+
+data class JournalEntryDraft(
+    val transactionId: UUID?,
+    val idempotencyKey: String?,
+    val entryType: JournalEntryType,
+    val description: String,
+    val lines: List<LedgerLineSpec>,
+)
+
+/**
+ * Append-only double-entry bookkeeping repository.
+ *
+ * Every journal entry must contain at least two positive-amount lines and satisfy
+ * `SUM(DEBIT) == SUM(CREDIT)` before any row is persisted. No update or delete
+ * operations are exposed; corrections must be recorded as new journal entries.
+ */
+class LedgerRepository {
+    fun validateBalanced(lines: List<LedgerLineSpec>) {
+        require(lines.size >= 2) { "Journal entry requires at least two ledger lines" }
+        var debitTotal = 0L
+        var creditTotal = 0L
+        for (line in lines) {
+            require(line.amountCents > 0L) { "Ledger line amountCents must be positive" }
+            when (line.direction) {
+                LedgerDirection.DEBIT -> debitTotal = Math.addExact(debitTotal, line.amountCents)
+                LedgerDirection.CREDIT -> creditTotal = Math.addExact(creditTotal, line.amountCents)
+            }
+        }
+        if (debitTotal <= 0L || debitTotal != creditTotal) {
+            throw UnbalancedJournalException(
+                "Unbalanced journal entry: debit=$debitTotal, credit=$creditTotal",
+            )
+        }
+    }
+
+    /** Inserts a balanced journal entry and its lines inside the caller's active transaction. */
+    fun recordEntryInTransaction(
+        draft: JournalEntryDraft,
+        now: OffsetDateTime = OffsetDateTime.now(),
+    ): UUID {
+        validateBalanced(draft.lines)
+        val entryId = UUID.randomUUID()
+        JournalEntriesTable.insert {
+            it[id] = entryId
+            it[transactionId] = draft.transactionId
+            it[idempotencyKey] = draft.idempotencyKey
+            it[entryType] = draft.entryType.name
+            it[description] = draft.description
+            it[createdAt] = now
+        }
+        for (line in draft.lines) {
+            LedgerLinesTable.insert {
+                it[id] = UUID.randomUUID()
+                it[journalEntryId] = entryId
+                it[accountId] = line.accountId
+                it[direction] = line.direction.name
+                it[amountCents] = line.amountCents
+                it[createdAt] = now
+            }
+        }
+        return entryId
+    }
+
+    fun recordEntry(draft: JournalEntryDraft, now: OffsetDateTime = OffsetDateTime.now()): UUID =
+        transaction { recordEntryInTransaction(draft, now) }
+
+    /** Ensures a system contra-account exists without racing under concurrent transactions. */
+    fun ensureSystemAccountInTransaction(
+        accountId: UUID,
+        ownerName: String,
+        email: String,
+        currency: String = "BRL",
+        now: OffsetDateTime = OffsetDateTime.now(),
+    ) {
+        val exists = AccountsTable.selectAll()
+            .where { AccountsTable.id eq accountId }
+            .limit(1)
+            .any()
+        if (exists) return
+        AccountsTable.insertIgnore {
+            it[id] = accountId
+            it[AccountsTable.ownerName] = ownerName
+            it[AccountsTable.email] = email
+            it[balance] = 0L
+            it[AccountsTable.currency] = currency
+            it[status] = "ACTIVE"
+            it[createdAt] = now
+            it[updatedAt] = now
+        }
+    }
+
+    fun getAccountJournal(accountId: UUID): AccountJournalDto? = transaction {
+        val accountExists = AccountsTable.selectAll()
+            .where { AccountsTable.id eq accountId }
+            .limit(1)
+            .any()
+        if (!accountExists) return@transaction null
+
+        val entryIds = LedgerLinesTable
+            .selectAll()
+            .where { LedgerLinesTable.accountId eq accountId }
+            .map { it[LedgerLinesTable.journalEntryId] }
+            .distinct()
+
+        if (entryIds.isEmpty()) {
+            return@transaction AccountJournalDto(accountId.toString(), 0L, 0L, emptyList())
+        }
+
+        val linesByEntry = LedgerLinesTable
+            .selectAll()
+            .where { LedgerLinesTable.journalEntryId inList entryIds }
+            .orderBy(LedgerLinesTable.createdAt to SortOrder.ASC)
+            .map(::rowToLineDto)
+            .groupBy { it.first }
+
+        val entries = JournalEntriesTable
+            .selectAll()
+            .where { JournalEntriesTable.id inList entryIds }
+            .orderBy(JournalEntriesTable.createdAt to SortOrder.DESC)
+            .map { row -> rowToEntryDto(row, linesByEntry[row[JournalEntriesTable.id]].orEmpty().map { it.second }) }
+
+        val (debitTotal, creditTotal) = sumAccountLines(accountId.toString(), entries)
+        AccountJournalDto(accountId.toString(), debitTotal, creditTotal, entries)
+    }
+
+    /** Returns global `(debitTotalCents, creditTotalCents)` across all persisted ledger lines. */
+    fun ledgerTotals(): Pair<Long, Long> = transaction {
+        var debitTotal = 0L
+        var creditTotal = 0L
+        LedgerLinesTable.selectAll().forEach { row ->
+            val amount = row[LedgerLinesTable.amountCents]
+            when (LedgerDirection.valueOf(row[LedgerLinesTable.direction])) {
+                LedgerDirection.DEBIT -> debitTotal = Math.addExact(debitTotal, amount)
+                LedgerDirection.CREDIT -> creditTotal = Math.addExact(creditTotal, amount)
+            }
+        }
+        debitTotal to creditTotal
+    }
+
+    private fun sumAccountLines(accountId: String, entries: List<JournalEntryDto>): Pair<Long, Long> {
+        var debits = 0L
+        var credits = 0L
+        for (entry in entries) {
+            for (line in entry.lines) {
+                if (line.accountId != accountId) continue
+                when (line.direction) {
+                    LedgerDirection.DEBIT -> debits = Math.addExact(debits, line.amountCents)
+                    LedgerDirection.CREDIT -> credits = Math.addExact(credits, line.amountCents)
+                }
+            }
+        }
+        return debits to credits
+    }
+
+    private fun rowToLineDto(row: ResultRow): Pair<UUID, LedgerLineDto> =
+        row[LedgerLinesTable.journalEntryId] to LedgerLineDto(
+            id = row[LedgerLinesTable.id].toString(),
+            accountId = row[LedgerLinesTable.accountId].toString(),
+            direction = LedgerDirection.valueOf(row[LedgerLinesTable.direction]),
+            amountCents = row[LedgerLinesTable.amountCents],
+            createdAtIso = row[LedgerLinesTable.createdAt].format(DateTimeFormatter.ISO_OFFSET_DATE_TIME),
+        )
+
+    private fun rowToEntryDto(row: ResultRow, lines: List<LedgerLineDto>): JournalEntryDto =
+        JournalEntryDto(
+            id = row[JournalEntriesTable.id].toString(),
+            transactionId = row[JournalEntriesTable.transactionId]?.toString(),
+            idempotencyKey = row[JournalEntriesTable.idempotencyKey],
+            entryType = JournalEntryType.valueOf(row[JournalEntriesTable.entryType]),
+            description = row[JournalEntriesTable.description],
+            createdAtIso = row[JournalEntriesTable.createdAt].format(DateTimeFormatter.ISO_OFFSET_DATE_TIME),
+            lines = lines,
+        )
+}

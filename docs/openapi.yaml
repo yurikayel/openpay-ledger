@@ -1,0 +1,404 @@
+openapi: 3.0.3
+info:
+  title: OpenPay Ledger API
+  version: 1.0.0
+  description: |
+    Transactional wallet and double-entry ledger API built with Ktor, Exposed, and PostgreSQL 16.
+    Payments execute inside a single ACID transaction covering conditional balance debit,
+    append-only double-entry journal postings (`SUM(DEBIT) == SUM(CREDIT)`), and outbox event insertion.
+    Outbound webhooks are signed with HMAC-SHA256 in `X-OpenPay-Signature` (`sha256=<hex>`).
+servers:
+  - url: http://localhost:8080
+    description: Local development server
+
+paths:
+  /health:
+    get:
+      summary: Database-backed readiness and liveness probe
+      operationId: getHealth
+      responses:
+        '200':
+          description: Application and database are healthy
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthResponseDto'
+        '503':
+          description: Database connectivity check (`SELECT 1`) failed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthResponseDto'
+
+  /api/v1/accounts:
+    get:
+      summary: List all accounts (including system contra-accounts)
+      operationId: listAccounts
+      responses:
+        '200':
+          description: Account list
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/AccountDto'
+
+  /api/v1/accounts/{id}:
+    get:
+      summary: Get account details and current cached balance
+      operationId: getAccount
+      parameters:
+        - $ref: '#/components/parameters/AccountId'
+      responses:
+        '200':
+          description: Account found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AccountDto'
+        '400':
+          description: Invalid account ID format
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '404':
+          description: Account not found
+
+  /api/v1/accounts/{id}/statement:
+    get:
+      summary: List account transactions (newest first)
+      operationId: getAccountStatement
+      parameters:
+        - $ref: '#/components/parameters/AccountId'
+      responses:
+        '200':
+          description: Transaction history
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/TransactionDto'
+        '400':
+          description: Invalid account ID format
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+
+  /api/v1/accounts/{id}/journal:
+    get:
+      summary: Retrieve double-entry journal entries and debit/credit totals for an account
+      operationId: getAccountJournal
+      parameters:
+        - $ref: '#/components/parameters/AccountId'
+      responses:
+        '200':
+          description: Account journal entries with balanced debit/credit legs
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AccountJournalDto'
+        '400':
+          description: Invalid account ID format
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '404':
+          description: Account not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+
+  /api/v1/accounts/{id}/status:
+    patch:
+      summary: Block or unblock an account (writes an audit event)
+      operationId: updateAccountStatus
+      parameters:
+        - $ref: '#/components/parameters/AccountId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BlockAccountRequest'
+      responses:
+        '204':
+          description: Account status updated
+        '400':
+          description: Invalid account ID or request body
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '404':
+          description: Account not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+
+  /api/v1/payments:
+    post:
+      summary: Execute an idempotent debit payment
+      description: |
+        Performs an atomic conditional debit (`balance >= amountCents` and `status = 'ACTIVE'`),
+        inserts the transaction row, increments the merchant clearing account balance, posts a
+        balanced double-entry journal entry (`DEBIT account`, `CREDIT clearing`), and enqueues
+        a `payment.completed` outbox event within the same database transaction.
+      operationId: createPayment
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: false
+          description: |
+            Optional idempotency key header. When present and non-blank, takes precedence over
+            `idempotencyKey` in the request body. Replays with matching `(accountId, amountCents)`
+            return the original transaction; mismatched payloads return `409 Conflict`.
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PaymentRequestDto'
+      responses:
+        '200':
+          description: Payment processed (or replayed idempotently)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PaymentResultDto'
+        '400':
+          description: Validation error, insufficient funds, blocked account, or missing account
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '409':
+          description: Idempotency-Key already used with different payment parameters
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '503':
+          description: Database unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+
+  /api/v1/audit:
+    get:
+      summary: List audit trail events (newest first)
+      operationId: listAuditEvents
+      responses:
+        '200':
+          description: Audit events
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/AuditEventDto'
+
+components:
+  parameters:
+    AccountId:
+      name: id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+
+  schemas:
+    HealthResponseDto:
+      type: object
+      required: [status, database]
+      properties:
+        status:
+          type: string
+          enum: [ok, degraded]
+        database:
+          type: string
+          enum: [up, down]
+
+    ApiError:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: string
+
+    AccountDto:
+      type: object
+      required: [id, ownerName, email, balanceCents, currency, status]
+      properties:
+        id:
+          type: string
+          format: uuid
+        ownerName:
+          type: string
+        email:
+          type: string
+          format: email
+        balanceCents:
+          type: integer
+          format: int64
+        currency:
+          type: string
+        status:
+          type: string
+          enum: [ACTIVE, BLOCKED]
+
+    TransactionDto:
+      type: object
+      required: [id, accountId, type, amountCents, createdAtIso]
+      properties:
+        id:
+          type: string
+          format: uuid
+        accountId:
+          type: string
+          format: uuid
+        type:
+          type: string
+          enum: [CREDIT, DEBIT, TRANSFER_OUT, TRANSFER_IN]
+        amountCents:
+          type: integer
+          format: int64
+          minimum: 1
+        counterparty:
+          type: string
+          nullable: true
+        createdAtIso:
+          type: string
+          format: date-time
+
+    PaymentRequestDto:
+      type: object
+      required: [accountId, amountCents, counterparty, idempotencyKey]
+      properties:
+        accountId:
+          type: string
+          format: uuid
+        amountCents:
+          type: integer
+          format: int64
+          minimum: 1
+        counterparty:
+          type: string
+        idempotencyKey:
+          type: string
+
+    PaymentResultDto:
+      type: object
+      required: [transactionId, newBalanceCents]
+      properties:
+        transactionId:
+          type: string
+          format: uuid
+        newBalanceCents:
+          type: integer
+          format: int64
+
+    BlockAccountRequest:
+      type: object
+      required: [blocked]
+      properties:
+        blocked:
+          type: boolean
+
+    AuditEventDto:
+      type: object
+      required: [id, actor, action, entityType, createdAtIso]
+      properties:
+        id:
+          type: string
+          format: uuid
+        actor:
+          type: string
+        action:
+          type: string
+        entityType:
+          type: string
+        entityId:
+          type: string
+          format: uuid
+          nullable: true
+        createdAtIso:
+          type: string
+          format: date-time
+
+    LedgerLineDto:
+      type: object
+      required: [id, accountId, direction, amountCents, createdAtIso]
+      properties:
+        id:
+          type: string
+          format: uuid
+        accountId:
+          type: string
+          format: uuid
+        direction:
+          type: string
+          enum: [DEBIT, CREDIT]
+        amountCents:
+          type: integer
+          format: int64
+          minimum: 1
+        createdAtIso:
+          type: string
+          format: date-time
+
+    JournalEntryDto:
+      type: object
+      required: [id, entryType, description, createdAtIso, lines]
+      properties:
+        id:
+          type: string
+          format: uuid
+        transactionId:
+          type: string
+          format: uuid
+          nullable: true
+        idempotencyKey:
+          type: string
+          nullable: true
+        entryType:
+          type: string
+          enum: [PAYMENT, CREDIT, ADJUSTMENT]
+        description:
+          type: string
+        createdAtIso:
+          type: string
+          format: date-time
+        lines:
+          type: array
+          minItems: 2
+          items:
+            $ref: '#/components/schemas/LedgerLineDto'
+
+    AccountJournalDto:
+      type: object
+      required: [accountId, debitTotalCents, creditTotalCents, entries]
+      properties:
+        accountId:
+          type: string
+          format: uuid
+        debitTotalCents:
+          type: integer
+          format: int64
+        creditTotalCents:
+          type: integer
+          format: int64
+        entries:
+          type: array
+          items:
+            $ref: '#/components/schemas/JournalEntryDto'
