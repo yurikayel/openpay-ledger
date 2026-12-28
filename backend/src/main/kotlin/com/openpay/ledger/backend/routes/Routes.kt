@@ -1,5 +1,6 @@
 package com.openpay.ledger.backend.routes
 
+import com.openpay.ledger.backend.ApiError
 import com.openpay.ledger.backend.model.BlockAccountRequest
 import com.openpay.ledger.backend.model.HealthResponseDto
 import com.openpay.ledger.backend.model.PaymentRequestDto
@@ -7,7 +8,9 @@ import com.openpay.ledger.backend.observability.LedgerMetrics
 import com.openpay.ledger.backend.repo.AccountRepository
 import com.openpay.ledger.backend.repo.AuditRepository
 import com.openpay.ledger.backend.repo.LedgerRepository
+import com.openpay.ledger.backend.repo.OutboxRepository
 import com.openpay.ledger.backend.repo.PaymentRepository
+import com.openpay.ledger.backend.repo.ReplayOutcome
 import com.openpay.ledger.backend.repo.StatementRepository
 import io.ktor.http.ContentType
 import io.ktor.http.HttpStatusCode
@@ -90,5 +93,32 @@ fun Route.configurePaymentRoutes(payments: PaymentRepository = defaultPayments) 
         val request = call.receive<PaymentRequestDto>()
         val key = call.request.headers["Idempotency-Key"]
         call.respond(payments.pay(request, key))
+    }
+}
+
+fun Route.configureAdminRoutes(
+    ledger: LedgerRepository,
+    outbox: OutboxRepository,
+    metrics: LedgerMetrics,
+) {
+    get("/api/v1/admin/reconcile") {
+        call.respond(HttpStatusCode.OK, ledger.reconcile())
+    }
+    post("/api/v1/admin/outbox/{id}/replay") {
+        val id = call.parameters["id"]
+            ?: return@post call.respond(HttpStatusCode.BadRequest, ApiError("Missing outbox event id"))
+        when (val result = outbox.replayDeadLetter(UUID.fromString(id), actor = "admin")) {
+            is ReplayOutcome.Replayed -> {
+                metrics.recordOutboxReplay()
+                call.respond(HttpStatusCode.OK, result.event)
+            }
+            ReplayOutcome.NotFound ->
+                call.respond(HttpStatusCode.NotFound, ApiError("Outbox event not found"))
+            is ReplayOutcome.NotDeadLetter ->
+                call.respond(
+                    HttpStatusCode.Conflict,
+                    ApiError("Outbox event is ${result.currentStatus}; only DEAD_LETTER events can be replayed"),
+                )
+        }
     }
 }

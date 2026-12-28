@@ -144,6 +144,8 @@ Full OpenAPI 3.0 specification: [docs/openapi.yaml](./docs/openapi.yaml)
 | POST | `/api/v1/payments` | Idempotent debit (`Idempotency-Key` header) |
 | PATCH | `/api/v1/accounts/{id}/status` | Block / unblock account |
 | GET | `/api/v1/audit` | Audit trail |
+| GET | `/api/v1/admin/reconcile` | Reconcile cached balances vs. `ledger_lines` |
+| POST | `/api/v1/admin/outbox/{id}/replay` | Requeue a `DEAD_LETTER` outbox event to `PENDING` |
 
 Payment errors return JSON `{ "error": "..." }`: **400** for invalid amount (`<= 0`), blank idempotency key, blocked accounts, insufficient funds, or missing accounts; **409 Conflict** when an `Idempotency-Key` is reused with different parameters; **503** when the database is unavailable.
 
@@ -183,6 +185,19 @@ The backend installs Ktor `MicrometerMetrics` backed by `PrometheusMeterRegistry
 - `openpay_credits_total` — accepted account credit operations.
 - `openpay_outbox_pending` — live count of `PENDING` and retryable `FAILED` outbox rows.
 - `openpay_outbox_dlq` — live count of `DEAD_LETTER` outbox rows.
+- `openpay_outbox_replayed_total` — dead-letter outbox events manually replayed via `/api/v1/admin/outbox/{id}/replay`.
+
+## How to verify in 60s
+
+1. **Zero-Docker tests (H2):** run `.\gradlew.bat :backend:test :shared:desktopTest --no-daemon` (or `./gradlew` on macOS/Linux).
+2. **Start full stack (PostgreSQL 16 + API):** run `docker compose up -d --build` (runs Flyway `V1` and `V2` automatically).
+3. **Check readiness, metrics & reconciliation:**
+   ```bash
+   curl -s http://localhost:8080/health
+   curl -s http://localhost:8080/api/v1/admin/reconcile
+   curl -s http://localhost:8080/metrics | grep openpay_
+   ```
+4. **Replay a dead-letter outbox event:** `curl -i -X POST http://localhost:8080/api/v1/admin/outbox/<dead-letter-uuid>/replay` (`200` on replay, `404` if missing, `409` if not `DEAD_LETTER`).
 
 ## Docs
 

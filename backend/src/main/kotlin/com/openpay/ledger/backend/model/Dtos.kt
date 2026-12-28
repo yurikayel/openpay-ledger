@@ -129,3 +129,20 @@ data class HealthResponseDto(
     val status: String,
     val database: String,
 )
+
+@Serializable
+data class AccountDiscrepancyDto(
+    val accountId: String,
+    val cachedBalanceCents: Long,
+    val ledgerBalanceCents: Long,
+    val deltaCents: Long,
+)
+
+@Serializable
+data class ReconciliationReportDto(
+    val balanced: Boolean,
+    val checkedAccounts: Int,
+    val discrepancies: List<AccountDiscrepancyDto>,
+    val totalDebitCents: Long,
+    val totalCreditCents: Long,
+)

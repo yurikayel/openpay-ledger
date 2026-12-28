@@ -1,5 +1,6 @@
 package com.openpay.ledger.backend.repo
 
+import com.openpay.ledger.backend.db.AuditEventsTable
 import com.openpay.ledger.backend.db.OutboxEventsTable
 import com.openpay.ledger.backend.model.OutboxEventDto
 import com.openpay.ledger.backend.model.OutboxEventStatus
@@ -16,6 +17,12 @@ import java.sql.ResultSet
 import java.time.OffsetDateTime
 import java.time.format.DateTimeFormatter
 import java.util.UUID
+
+sealed interface ReplayOutcome {
+    data class Replayed(val event: OutboxEventDto) : ReplayOutcome
+    data object NotFound : ReplayOutcome
+    data class NotDeadLetter(val currentStatus: OutboxEventStatus) : ReplayOutcome
+}
 
 data class OutboxDraft(
     val aggregateType: String,
@@ -155,6 +162,47 @@ class OutboxRepository {
             it[lastError] = error
             it[updatedAt] = now
         } > 0
+    }
+
+    /**
+     * Atomically transitions a `DEAD_LETTER` outbox event back to `PENDING` (`attempts = 0`,
+     * `next_attempt_at = now`, `last_error = null`) and records an `OUTBOX_REPLAY` audit event.
+     */
+    fun replayDeadLetter(
+        id: UUID,
+        actor: String = "admin",
+        now: OffsetDateTime = OffsetDateTime.now(),
+    ): ReplayOutcome = transaction {
+        val updated = OutboxEventsTable.update({
+            (OutboxEventsTable.id eq id) and (OutboxEventsTable.status eq OutboxEventStatus.DEAD_LETTER.name)
+        }) {
+            it[status] = OutboxEventStatus.PENDING.name
+            it[attempts] = 0
+            it[nextAttemptAt] = now
+            it[lastError] = null
+            it[updatedAt] = now
+        }
+        if (updated == 0) {
+            val existing = OutboxEventsTable.selectAll().where { OutboxEventsTable.id eq id }.firstOrNull()
+                ?: return@transaction ReplayOutcome.NotFound
+            return@transaction ReplayOutcome.NotDeadLetter(
+                OutboxEventStatus.valueOf(existing[OutboxEventsTable.status]),
+            )
+        }
+        recordReplayAudit(id, actor, now)
+        val replayed = OutboxEventsTable.selectAll().where { OutboxEventsTable.id eq id }.first()
+        ReplayOutcome.Replayed(rowToDto(replayed))
+    }
+
+    private fun recordReplayAudit(eventId: UUID, actor: String, now: OffsetDateTime) {
+        AuditEventsTable.insert {
+            it[AuditEventsTable.id] = UUID.randomUUID()
+            it[AuditEventsTable.actor] = actor
+            it[AuditEventsTable.action] = "OUTBOX_REPLAY"
+            it[AuditEventsTable.entityType] = "outbox_event"
+            it[AuditEventsTable.entityId] = eventId
+            it[AuditEventsTable.createdAt] = now
+        }
     }
 
     private fun selectDueRows(now: OffsetDateTime, limit: Int): List<OutboxEventDto> {

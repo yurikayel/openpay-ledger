@@ -36,7 +36,8 @@ paths:
       description: |
         Exposes JVM/Ktor metrics via Micrometer together with OpenPay business metrics:
         `openpay_payments_total{outcome="accepted|idempotent|insufficient_funds|conflict|invalid"}`,
-        `openpay_credits_total`, `openpay_outbox_pending`, and `openpay_outbox_dlq`.
+        `openpay_credits_total`, `openpay_outbox_pending`, `openpay_outbox_dlq`,
+        and `openpay_outbox_replayed_total`.
       operationId: getMetrics
       responses:
         '200':
@@ -222,6 +223,64 @@ paths:
                 type: array
                 items:
                   $ref: '#/components/schemas/AuditEventDto'
+
+  /api/v1/admin/reconcile:
+    get:
+      summary: Reconcile cached account balances against append-only ledger lines
+      description: |
+        Compares `accounts.balance` against `SUM(CREDIT) - SUM(DEBIT)` from `ledger_lines` for
+        every customer account and the merchant clearing system account. The treasury issuance
+        contra-account is pinned at `0` by `CHECK (balance >= 0)` and verified via the global
+        double-entry invariant (`totalDebitCents == totalCreditCents`).
+      operationId: reconcileLedger
+      responses:
+        '200':
+          description: Reconciliation report
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReconciliationReportDto'
+
+  /api/v1/admin/outbox/{id}/replay:
+    post:
+      summary: Replay a dead-letter outbox event back to PENDING
+      description: |
+        Atomically transitions a `DEAD_LETTER` outbox event back to `PENDING` (`attempts = 0`,
+        `next_attempt_at = now`, `last_error = null`), inserts an `OUTBOX_REPLAY` audit event,
+        and increments `openpay_outbox_replayed_total`.
+      operationId: replayOutboxEvent
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Event requeued to PENDING
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OutboxEventDto'
+        '400':
+          description: Invalid event ID format
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '404':
+          description: Outbox event not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '409':
+          description: Event is not in DEAD_LETTER status
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
 
 components:
   parameters:
@@ -418,3 +477,85 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/JournalEntryDto'
+
+    AccountDiscrepancyDto:
+      type: object
+      required: [accountId, cachedBalanceCents, ledgerBalanceCents, deltaCents]
+      properties:
+        accountId:
+          type: string
+          format: uuid
+        cachedBalanceCents:
+          type: integer
+          format: int64
+        ledgerBalanceCents:
+          type: integer
+          format: int64
+        deltaCents:
+          type: integer
+          format: int64
+
+    ReconciliationReportDto:
+      type: object
+      required: [balanced, checkedAccounts, discrepancies, totalDebitCents, totalCreditCents]
+      properties:
+        balanced:
+          type: boolean
+        checkedAccounts:
+          type: integer
+          format: int32
+        discrepancies:
+          type: array
+          items:
+            $ref: '#/components/schemas/AccountDiscrepancyDto'
+        totalDebitCents:
+          type: integer
+          format: int64
+        totalCreditCents:
+          type: integer
+          format: int64
+
+    OutboxEventDto:
+      type: object
+      required:
+        - id
+        - aggregateType
+        - aggregateId
+        - eventType
+        - payload
+        - status
+        - attempts
+        - maxAttempts
+        - nextAttemptAtIso
+        - createdAtIso
+      properties:
+        id:
+          type: string
+          format: uuid
+        aggregateType:
+          type: string
+        aggregateId:
+          type: string
+          format: uuid
+        eventType:
+          type: string
+        payload:
+          type: string
+        status:
+          type: string
+          enum: [PENDING, SENT, FAILED, DEAD_LETTER]
+        attempts:
+          type: integer
+          format: int32
+        maxAttempts:
+          type: integer
+          format: int32
+        nextAttemptAtIso:
+          type: string
+          format: date-time
+        lastError:
+          type: string
+          nullable: true
+        createdAtIso:
+          type: string
+          format: date-time

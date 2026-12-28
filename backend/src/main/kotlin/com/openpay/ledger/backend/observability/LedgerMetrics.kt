@@ -20,6 +20,7 @@ class LedgerMetrics(
 ) {
     private var paymentCounters: Map<PaymentOutcome, Counter>? = null
     private var creditsCounter: Counter? = null
+    private var outboxReplayedCounter: Counter? = null
     private var gaugesRegistered: Boolean = false
 
     @Synchronized
@@ -35,6 +36,11 @@ class LedgerMetrics(
         if (creditsCounter == null) {
             creditsCounter = Counter.builder("openpay_credits_total")
                 .description("Total accepted account credit operations")
+                .register(registry)
+        }
+        if (outboxReplayedCounter == null) {
+            outboxReplayedCounter = Counter.builder("openpay_outbox_replayed_total")
+                .description("Total dead-letter outbox events manually replayed")
                 .register(registry)
         }
         if (!gaugesRegistered) {
@@ -58,6 +64,11 @@ class LedgerMetrics(
     fun recordCredit() {
         ensureRegistered()
         creditsCounter!!.increment()
+    }
+
+    fun recordOutboxReplay() {
+        ensureRegistered()
+        outboxReplayedCounter!!.increment()
     }
 
     fun scrape(): String {

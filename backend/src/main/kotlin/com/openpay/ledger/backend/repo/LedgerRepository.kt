@@ -3,17 +3,21 @@ package com.openpay.ledger.backend.repo
 import com.openpay.ledger.backend.db.AccountsTable
 import com.openpay.ledger.backend.db.JournalEntriesTable
 import com.openpay.ledger.backend.db.LedgerLinesTable
+import com.openpay.ledger.backend.model.AccountDiscrepancyDto
 import com.openpay.ledger.backend.model.AccountJournalDto
 import com.openpay.ledger.backend.model.JournalEntryDto
 import com.openpay.ledger.backend.model.JournalEntryType
 import com.openpay.ledger.backend.model.LedgerDirection
 import com.openpay.ledger.backend.model.LedgerLineDto
+import com.openpay.ledger.backend.model.ReconciliationReportDto
 import org.jetbrains.exposed.sql.ResultRow
 import org.jetbrains.exposed.sql.SortOrder
-import org.jetbrains.exposed.sql.insertIgnore
 import org.jetbrains.exposed.sql.insert
+import org.jetbrains.exposed.sql.insertIgnore
 import org.jetbrains.exposed.sql.selectAll
+import org.jetbrains.exposed.sql.transactions.TransactionManager
 import org.jetbrains.exposed.sql.transactions.transaction
+import java.sql.Connection
 import java.time.OffsetDateTime
 import java.time.format.DateTimeFormatter
 import java.util.UUID
@@ -171,6 +175,87 @@ class LedgerRepository {
             }
         }
         debitTotal to creditTotal
+    }
+
+    /**
+     * Reconciles cached `accounts.balance` against net `ledger_lines` (`SUM(CREDIT) - SUM(DEBIT)`)
+     * for every customer account and `SystemAccounts.MERCHANT_CLEARING_ID`.
+     * `SystemAccounts.TREASURY_ID` is pinned at `0` by `CHECK (balance >= 0)` and verified via the
+     * global double-entry invariant (`totalDebitCents == totalCreditCents`).
+     */
+    fun reconcile(): ReconciliationReportDto = transaction {
+        val ledgerByAccount = fetchLedgerSumsByAccount()
+        val (totalDebit, totalCredit) = sumLedgerTotals(ledgerByAccount)
+        val (checkedAccounts, discrepancies) = findBalanceDiscrepancies(ledgerByAccount)
+        ReconciliationReportDto(
+            balanced = discrepancies.isEmpty() && totalDebit == totalCredit,
+            checkedAccounts = checkedAccounts,
+            discrepancies = discrepancies,
+            totalDebitCents = totalDebit,
+            totalCreditCents = totalCredit,
+        )
+    }
+
+    private fun sumLedgerTotals(ledgerByAccount: Map<UUID, Pair<Long, Long>>): Pair<Long, Long> {
+        var totalDebit = 0L
+        var totalCredit = 0L
+        ledgerByAccount.values.forEach { (debit, credit) ->
+            totalDebit = Math.addExact(totalDebit, debit)
+            totalCredit = Math.addExact(totalCredit, credit)
+        }
+        return totalDebit to totalCredit
+    }
+
+    private fun findBalanceDiscrepancies(
+        ledgerByAccount: Map<UUID, Pair<Long, Long>>,
+    ): Pair<Int, List<AccountDiscrepancyDto>> {
+        val discrepancies = mutableListOf<AccountDiscrepancyDto>()
+        var checkedAccounts = 0
+        AccountsTable.selectAll().orderBy(AccountsTable.id to SortOrder.ASC).forEach { row ->
+            val accountId = row[AccountsTable.id]
+            if (accountId == SystemAccounts.TREASURY_ID) return@forEach
+            checkedAccounts++
+            checkAccountBalance(accountId, row[AccountsTable.balance], ledgerByAccount[accountId])
+                ?.let(discrepancies::add)
+        }
+        return checkedAccounts to discrepancies
+    }
+
+    private fun checkAccountBalance(
+        accountId: UUID,
+        cachedBalance: Long,
+        ledgerSums: Pair<Long, Long>?,
+    ): AccountDiscrepancyDto? {
+        val (debit, credit) = ledgerSums ?: (0L to 0L)
+        val net = Math.subtractExact(credit, debit)
+        if (cachedBalance == net) return null
+        return AccountDiscrepancyDto(
+            accountId = accountId.toString(),
+            cachedBalanceCents = cachedBalance,
+            ledgerBalanceCents = net,
+            deltaCents = Math.subtractExact(cachedBalance, net),
+        )
+    }
+
+    private fun fetchLedgerSumsByAccount(): Map<UUID, Pair<Long, Long>> {
+        val sql = """
+            SELECT account_id,
+                   COALESCE(SUM(CASE WHEN direction = 'DEBIT' THEN amount_cents ELSE 0 END), 0) AS debit_total,
+                   COALESCE(SUM(CASE WHEN direction = 'CREDIT' THEN amount_cents ELSE 0 END), 0) AS credit_total
+            FROM ledger_lines
+            GROUP BY account_id
+        """.trimIndent()
+        val conn = TransactionManager.current().connection.connection as Connection
+        return conn.prepareStatement(sql).use { stmt ->
+            stmt.executeQuery().use { rs ->
+                buildMap {
+                    while (rs.next()) {
+                        val id = rs.getObject("account_id", UUID::class.java)
+                        put(id, rs.getLong("debit_total") to rs.getLong("credit_total"))
+                    }
+                }
+            }
+        }
     }
 
     private fun sumAccountLines(accountId: String, entries: List<JournalEntryDto>): Pair<Long, Long> {
