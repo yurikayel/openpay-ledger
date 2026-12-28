@@ -21,6 +21,7 @@ import {
   isValidUuid,
 } from './admin-client';
 import { OutboxController } from './outbox-controller';
+import { RefundController } from './refund-controller';
 
 @Component({
   selector: 'app-root',
@@ -100,6 +101,85 @@ import { OutboxController } from './outbox-controller';
               </tr>
             </tbody>
           </table>
+        </div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-header">
+          <h2>Payment Lookup &amp; Refund</h2>
+          <button
+            *ngIf="refund.payment"
+            (click)="refund.reset()"
+            class="secondary"
+            [disabled]="refund.refunding"
+          >
+            Clear
+          </button>
+        </div>
+        <p class="muted">
+          Look up a payment by UUID using <code>X-Admin-Api-Key</code> and issue an idempotent compensating refund.
+          Each refund sends a freshly generated <code>Idempotency-Key</code> after explicit confirmation.
+        </p>
+        <div class="controls-row">
+          <input
+            type="text"
+            autocomplete="off"
+            name="refundPaymentId"
+            placeholder="Payment UUID"
+            [value]="refund.paymentIdInput"
+            (input)="onRefundPaymentIdInput($event)"
+            (keydown.enter)="refund.lookup()"
+          />
+          <button (click)="refund.lookup()" class="secondary" [disabled]="refund.lookingUp || refund.refunding">
+            {{ refund.lookingUp ? 'Looking up…' : 'Lookup Payment' }}
+          </button>
+        </div>
+        <p class="error" *ngIf="refund.lookupError">{{ refund.lookupError }}</p>
+        <p class="error" *ngIf="refund.refundError">{{ refund.refundError }}</p>
+        <p class="muted" *ngIf="refund.confirmCancelled">Refund cancelled before submission.</p>
+        <p class="success" *ngIf="refund.refundResult as res">
+          Refunded <code>{{ res.paymentId }}</code> ({{ format(res.amountCents) }}) →
+          <strong>{{ res.status }}</strong> · Entry <code>{{ shortId(res.refundJournalEntryId) }}</code> ·
+          New balance: {{ format(res.newBalanceCents) }}
+        </p>
+        <div *ngIf="refund.payment as p" class="report-summary">
+          <p>
+            Status:
+            <span
+              class="badge"
+              [class.badge-ok]="p.status === 'COMPLETED'"
+              [class.badge-neutral]="p.status === 'REFUNDED'"
+              [class.badge-warn]="p.status !== 'COMPLETED' && p.status !== 'REFUNDED'"
+            >{{ p.status }}</span>
+          </p>
+          <dl class="detail-grid">
+            <div><dt>Payment ID</dt><dd><code>{{ p.id }}</code></dd></div>
+            <div><dt>Account ID</dt><dd><code>{{ p.accountId }}</code></dd></div>
+            <div><dt>Type</dt><dd>{{ p.type }}</dd></div>
+            <div><dt>Amount</dt><dd>{{ format(p.amountCents) }}</dd></div>
+            <div><dt>Counterparty</dt><dd>{{ p.counterparty ?? '—' }}</dd></div>
+            <div><dt>Created</dt><dd>{{ p.createdAt }}</dd></div>
+          </dl>
+          <div class="controls-row" *ngIf="refund.canRefund || refund.refunding">
+            <input
+              type="text"
+              autocomplete="off"
+              name="refundReason"
+              maxlength="200"
+              placeholder="Optional refund reason"
+              [value]="refund.reasonInput"
+              (input)="onRefundReasonInput($event)"
+            />
+            <button (click)="refund.submitRefund()" class="danger" [disabled]="!refund.canRefund">
+              {{ refund.refunding ? 'Refunding…' : 'Issue Refund' }}
+            </button>
+          </div>
+          <p class="muted" *ngIf="p.status === 'REFUNDED'">
+            This payment has already been refunded and cannot be refunded again.
+          </p>
+          <p class="muted" *ngIf="p.status !== 'REFUNDED' && p.type !== 'DEBIT'">
+            Only <code>DEBIT</code> payments are eligible for compensating refunds.
+          </p>
         </div>
       </section>
 
@@ -262,6 +342,13 @@ export class AppComponent implements OnInit {
     refreshReconcile: () => this.runReconcile(),
     refreshAudit: () => this.loadAudit(),
   });
+  readonly refund = new RefundController({
+    lookupPayment: (id) => firstValueFrom(this.api.getPayment(id)),
+    refundPayment: (id, key, reason) => firstValueFrom(this.api.refundPayment(id, key, reason)),
+    confirmRefund: (p) =>
+      confirm(`Refund ${formatCents(p.amountCents)} for payment ${p.id}? This posts a compensating ledger entry.`),
+    refreshAfterRefund: () => this.refreshAfterRefund(),
+  });
 
   readonly auditLimit = DEFAULT_AUDIT_LIMIT;
   accounts: Account[] = [];
@@ -303,6 +390,7 @@ export class AppComponent implements OnInit {
     this.reconcileError = '';
     this.auditError = '';
     this.outbox.clearMessages();
+    this.refund.clearMessages();
     this.loadAudit();
     void this.outbox.load();
   }
@@ -313,6 +401,26 @@ export class AppComponent implements OnInit {
     this.audit = [];
     this.auditError = '';
     this.auditHasLoaded = false;
+    this.refund.reset();
+  }
+
+  onRefundPaymentIdInput(event: Event): void {
+    this.refund.paymentIdInput = (event.target as HTMLInputElement).value;
+  }
+
+  onRefundReasonInput(event: Event): void {
+    this.refund.reasonInput = (event.target as HTMLInputElement).value;
+  }
+
+  private refreshAfterRefund(): void {
+    this.reload();
+    this.runReconcile();
+    if (!this.hasApiKey && !this.auditHasLoaded) {
+      this.loadAudit();
+    }
+    if (!this.hasApiKey && !this.outbox.hasLoaded) {
+      void this.outbox.load();
+    }
   }
 
   onOutboxFilterChange(event: Event): void {

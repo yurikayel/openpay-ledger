@@ -11,7 +11,10 @@ import {
   buildAuditUrl,
   buildOutboxListUrl,
   buildOutboxReplayUrl,
+  buildPaymentLookupUrl,
+  buildPaymentRefundUrl,
   buildReconcileUrl,
+  buildRefundHeaders,
 } from './admin-client';
 import type {
   Account,
@@ -23,7 +26,10 @@ import type {
   OutboxEventStatus,
   OutboxEventSummary,
   OutboxStatusFilter,
+  PaymentSummary,
   ReconciliationReport,
+  RefundRequest,
+  RefundResult,
 } from './models';
 
 export type {
@@ -36,7 +42,10 @@ export type {
   OutboxEventStatus,
   OutboxEventSummary,
   OutboxStatusFilter,
+  PaymentSummary,
   ReconciliationReport,
+  RefundRequest,
+  RefundResult,
 };
 
 @Injectable({ providedIn: 'root' })
@@ -103,6 +112,27 @@ export class ApiService {
       buildOutboxReplayUrl(this.base, id),
       {},
       { headers: this.adminHeaders() },
+    );
+  }
+
+  getPayment(paymentId: string): Observable<PaymentSummary> {
+    return this.http.get<PaymentSummary>(
+      buildPaymentLookupUrl(this.base, paymentId),
+      { headers: this.adminHeaders() },
+    );
+  }
+
+  refundPayment(
+    paymentId: string,
+    idempotencyKey: string,
+    reason?: string,
+  ): Observable<RefundResult> {
+    const trimmedReason = reason?.trim();
+    const body: RefundRequest = trimmedReason ? { reason: trimmedReason } : {};
+    return this.http.post<RefundResult>(
+      buildPaymentRefundUrl(this.base, paymentId),
+      body,
+      { headers: new HttpHeaders(buildRefundHeaders(this.apiKeys.get(), idempotencyKey)) },
     );
   }
 

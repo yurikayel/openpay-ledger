@@ -37,6 +37,17 @@ data class PaymentResultDto(
 )
 
 @Serializable
+data class PaymentSummaryDto(
+    val id: String,
+    val accountId: String,
+    val type: String,
+    val amountCents: Long,
+    val status: String,
+    val counterparty: String? = null,
+    val createdAt: String,
+)
+
+@Serializable
 data class RefundRequestDto(
     val idempotencyKey: String? = null,
     val reason: String? = null,

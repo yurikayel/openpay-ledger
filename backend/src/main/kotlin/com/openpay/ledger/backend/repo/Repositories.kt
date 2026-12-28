@@ -10,6 +10,7 @@ import com.openpay.ledger.backend.model.LedgerDirection
 import com.openpay.ledger.backend.model.PaymentCompletedPayload
 import com.openpay.ledger.backend.model.PaymentRequestDto
 import com.openpay.ledger.backend.model.PaymentResultDto
+import com.openpay.ledger.backend.model.PaymentSummaryDto
 import com.openpay.ledger.backend.model.TransactionDto
 import com.openpay.ledger.backend.observability.LedgerMetrics
 import com.openpay.ledger.backend.observability.PaymentOutcome
@@ -108,6 +109,23 @@ class PaymentRepository(
         const val UNIQUE_VIOLATION_SQL_STATE = "23505"
         const val TYPE_DEBIT = "DEBIT"
         const val TYPE_CREDIT = "CREDIT"
+    }
+
+    fun findSummary(id: UUID): PaymentSummaryDto? = transaction {
+        TransactionsTable.selectAll()
+            .where { TransactionsTable.id eq id }
+            .firstOrNull()
+            ?.let { row ->
+                PaymentSummaryDto(
+                    id = row[TransactionsTable.id].toString(),
+                    accountId = row[TransactionsTable.accountId].toString(),
+                    type = row[TransactionsTable.type],
+                    amountCents = row[TransactionsTable.amount],
+                    status = row[TransactionsTable.status],
+                    counterparty = row[TransactionsTable.counterparty],
+                    createdAt = row[TransactionsTable.createdAt].format(DateTimeFormatter.ISO_OFFSET_DATE_TIME),
+                )
+            }
     }
 
     fun pay(request: PaymentRequestDto, headerKey: String?, requestId: String? = null): PaymentResultDto {

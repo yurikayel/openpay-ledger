@@ -74,3 +74,27 @@ export interface OutboxEventList {
   statusFilter: OutboxEventStatus | null;
   limit: number;
 }
+
+export interface PaymentSummary {
+  id: string;
+  accountId: string;
+  type: string;
+  amountCents: number;
+  status: string;
+  counterparty: string | null;
+  createdAt: string;
+}
+
+export interface RefundRequest {
+  idempotencyKey?: string;
+  reason?: string;
+}
+
+export interface RefundResult {
+  paymentId: string;
+  refundJournalEntryId: string;
+  accountId: string;
+  amountCents: number;
+  newBalanceCents: number;
+  status: string;
+}

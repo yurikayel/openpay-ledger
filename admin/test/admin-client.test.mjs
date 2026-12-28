@@ -2,9 +2,11 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import adminClient from '../dist/out-tsc/spec/admin-client.js';
 import outboxControllerMod from '../dist/out-tsc/spec/outbox-controller.js';
+import refundControllerMod from '../dist/out-tsc/spec/refund-controller.js';
 
 const {
   ADMIN_API_KEY_HEADER,
+  IDEMPOTENCY_KEY_HEADER,
   AdminApiKeyStore,
   DEFAULT_AUDIT_LIMIT,
   DEFAULT_OUTBOX_LIMIT,
@@ -15,18 +17,25 @@ const {
   buildAuditUrl,
   buildOutboxListUrl,
   buildOutboxReplayUrl,
+  buildPaymentLookupUrl,
+  buildPaymentRefundUrl,
   buildReconcileUrl,
+  buildRefundHeaders,
+  canRefundPayment,
   canReplayOutboxEvent,
   clampPageLimit,
   extractErrorMessage,
   extractHttpStatus,
   formatCents,
+  formatRefundErrorMessage,
+  generateIdempotencyKey,
   getOutboxEmptyMessage,
   isAdminAuthErrorStatus,
   isValidUuid,
 } = adminClient;
 
 const { OutboxController } = outboxControllerMod;
+const { RefundController } = refundControllerMod;
 
 describe('AdminApiKeyStore (in-memory only)', () => {
   it('starts empty and trims keys on set', () => {
@@ -348,5 +357,221 @@ describe('extractErrorMessage', () => {
     assert.equal(extractErrorMessage({ message: 'Network down' }, 'Fallback'), 'Network down');
     assert.equal(extractErrorMessage({}, 'Fallback'), 'Fallback');
     assert.equal(extractErrorMessage(null, 'Fallback'), 'Fallback');
+  });
+});
+
+describe('Refund URL/header helpers and idempotency key generation', () => {
+  it('builds payment lookup/refund URLs and refund headers with Idempotency-Key', () => {
+    const base = 'http://localhost:8080///';
+    assert.equal(
+      buildPaymentLookupUrl(base, ' 11111111-2222-3333-4444-555555555555 '),
+      'http://localhost:8080/api/v1/payments/11111111-2222-3333-4444-555555555555',
+    );
+    assert.equal(
+      buildPaymentRefundUrl(base, 'id/with space'),
+      'http://localhost:8080/api/v1/payments/id%2Fwith%20space/refund',
+    );
+    assert.deepEqual(buildRefundHeaders('  admin-key  ', '  idem-key-1  '), {
+      [ADMIN_API_KEY_HEADER]: 'admin-key',
+      [IDEMPOTENCY_KEY_HEADER]: 'idem-key-1',
+    });
+    assert.deepEqual(buildRefundHeaders('', 'idem-key-2'), {
+      [IDEMPOTENCY_KEY_HEADER]: 'idem-key-2',
+    });
+  });
+
+  it('generates non-empty idempotency keys using crypto.randomUUID with fallback', () => {
+    const generated = generateIdempotencyKey();
+    assert.equal(typeof generated, 'string');
+    assert.ok(generated.length >= 16);
+
+    const originalCrypto = globalThis.crypto;
+    Object.defineProperty(globalThis, 'crypto', { value: undefined, configurable: true });
+    try {
+      const fallback = generateIdempotencyKey();
+      assert.ok(fallback.startsWith('refund-'));
+      assert.ok(fallback.length > 10);
+    } finally {
+      Object.defineProperty(globalThis, 'crypto', { value: originalCrypto, configurable: true });
+    }
+  });
+
+  it('checks refund eligibility and formats bare 401/403/404/409/503 statuses cleanly', () => {
+    assert.equal(canRefundPayment({ type: 'DEBIT', status: 'COMPLETED' }), true);
+    assert.equal(canRefundPayment({ type: 'DEBIT', status: 'REFUNDED' }), false);
+    assert.equal(canRefundPayment({ type: 'CREDIT', status: 'COMPLETED' }), false);
+    assert.equal(canRefundPayment(null), false);
+
+    assert.equal(formatRefundErrorMessage({ status: 401 }, 'Fallback'), 'HTTP 401: Missing X-Admin-Api-Key header.');
+    assert.equal(formatRefundErrorMessage({ status: 403 }, 'Fallback'), 'HTTP 403: Invalid X-Admin-Api-Key header.');
+    assert.equal(formatRefundErrorMessage({ status: 404 }, 'Fallback'), 'HTTP 404: Payment not found.');
+    assert.match(formatRefundErrorMessage({ status: 409 }, 'Fallback'), /^HTTP 409:/);
+    assert.match(formatRefundErrorMessage({ status: 503 }, 'Fallback'), /^HTTP 503:/);
+    assert.equal(
+      formatRefundErrorMessage({ status: 409, error: { error: 'Payment has already been refunded' } }, 'Fallback'),
+      'HTTP 409: Payment has already been refunded',
+    );
+  });
+});
+
+describe('RefundController (lookup, confirmation guard, happy path, REFUNDED guard, and 409)', () => {
+  const samplePayment = {
+    id: '11111111-2222-3333-4444-555555555555',
+    accountId: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
+    type: 'DEBIT',
+    amountCents: 3500,
+    status: 'COMPLETED',
+    counterparty: 'Coffee Shop',
+    createdAt: '2026-05-01T12:00:00Z',
+  };
+
+  it('validates UUID before lookup and displays lookup errors for 401/403/404/503', async () => {
+    let lookupCalls = 0;
+    const controller = new RefundController({
+      async lookupPayment() {
+        lookupCalls += 1;
+        throw { status: 404, error: { error: 'Payment not found' } };
+      },
+      async refundPayment() {
+        throw new Error('should not refund');
+      },
+      confirmRefund: () => true,
+      refreshAfterRefund() {},
+    });
+
+    controller.paymentIdInput = 'bad-id';
+    await controller.lookup();
+    assert.equal(lookupCalls, 0);
+    assert.equal(controller.lookupError, 'Enter a valid payment UUID.');
+
+    controller.paymentIdInput = `  ${samplePayment.id}  `;
+    await controller.lookup();
+    assert.equal(lookupCalls, 1);
+    assert.equal(controller.payment, null);
+    assert.equal(controller.lookupError, 'HTTP 404: Payment not found');
+  });
+
+  it('enforces confirmation guard before calling refundPayment', async () => {
+    let confirmCalls = 0;
+    let refundCalls = 0;
+    const controller = new RefundController({
+      async lookupPayment() {
+        return samplePayment;
+      },
+      async refundPayment() {
+        refundCalls += 1;
+        throw new Error('should not run when unconfirmed');
+      },
+      confirmRefund: () => {
+        confirmCalls += 1;
+        return false;
+      },
+      refreshAfterRefund() {},
+    });
+
+    controller.paymentIdInput = samplePayment.id;
+    await controller.lookup();
+    await controller.submitRefund();
+
+    assert.equal(confirmCalls, 1);
+    assert.equal(refundCalls, 0);
+    assert.equal(controller.confirmCancelled, true);
+    assert.equal(controller.payment?.status, 'COMPLETED');
+  });
+
+  it('submits refund with generated idempotency key, flips status to REFUNDED, and triggers refresh', async () => {
+    const refundCalls = [];
+    let refreshes = 0;
+    const controller = new RefundController({
+      async lookupPayment() {
+        return samplePayment;
+      },
+      async refundPayment(id, idempotencyKey, reason) {
+        refundCalls.push({ id, idempotencyKey, reason });
+        return {
+          paymentId: id,
+          refundJournalEntryId: '99999999-2222-3333-4444-555555555555',
+          accountId: samplePayment.accountId,
+          amountCents: samplePayment.amountCents,
+          newBalanceCents: 10000,
+          status: 'REFUNDED',
+        };
+      },
+      confirmRefund: () => true,
+      refreshAfterRefund() {
+        refreshes += 1;
+      },
+      generateIdempotencyKey: () => 'fixed-idem-key-123',
+    });
+
+    controller.paymentIdInput = samplePayment.id;
+    controller.reasonInput = '  Duplicate charge  ';
+    await controller.lookup();
+    assert.equal(controller.canRefund, true);
+
+    await controller.submitRefund();
+    assert.deepEqual(refundCalls, [
+      { id: samplePayment.id, idempotencyKey: 'fixed-idem-key-123', reason: 'Duplicate charge' },
+    ]);
+    assert.equal(controller.lastIdempotencyKey, 'fixed-idem-key-123');
+    assert.equal(controller.payment?.status, 'REFUNDED');
+    assert.equal(controller.canRefund, false);
+    assert.equal(controller.reasonInput, '');
+    assert.equal(refreshes, 1);
+  });
+
+  it('blocks refund submission for already REFUNDED payment without prompting or calling API', async () => {
+    let confirmCalls = 0;
+    let refundCalls = 0;
+    const controller = new RefundController({
+      async lookupPayment() {
+        return { ...samplePayment, status: 'REFUNDED' };
+      },
+      async refundPayment() {
+        refundCalls += 1;
+        throw new Error('should not refund');
+      },
+      confirmRefund: () => {
+        confirmCalls += 1;
+        return true;
+      },
+      refreshAfterRefund() {},
+    });
+
+    controller.paymentIdInput = samplePayment.id;
+    await controller.lookup();
+    assert.equal(controller.canRefund, false);
+
+    await controller.submitRefund();
+    assert.equal(confirmCalls, 0);
+    assert.equal(refundCalls, 0);
+    assert.equal(controller.refundError, 'Payment has already been refunded.');
+  });
+
+  it('handles 409 conflict cleanly without flipping local status or refreshing', async () => {
+    let refreshes = 0;
+    const controller = new RefundController({
+      async lookupPayment() {
+        return samplePayment;
+      },
+      async refundPayment() {
+        throw { status: 409, error: { error: 'Payment has already been refunded' } };
+      },
+      confirmRefund: () => true,
+      refreshAfterRefund() {
+        refreshes += 1;
+      },
+      generateIdempotencyKey: () => 'conflict-idem-key',
+    });
+
+    controller.paymentIdInput = samplePayment.id;
+    await controller.lookup();
+    await controller.submitRefund();
+
+    assert.equal(controller.refunding, false);
+    assert.equal(controller.refundResult, null);
+    assert.equal(controller.refundError, 'HTTP 409: Payment has already been refunded');
+    assert.equal(controller.payment?.status, 'COMPLETED');
+    assert.equal(refreshes, 0);
   });
 });

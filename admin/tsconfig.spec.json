@@ -11,6 +11,7 @@
   "files": [
     "src/app/models.ts",
     "src/app/admin-client.ts",
-    "src/app/outbox-controller.ts"
+    "src/app/outbox-controller.ts",
+    "src/app/refund-controller.ts"
   ]
 }
