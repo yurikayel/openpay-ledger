@@ -145,7 +145,7 @@ Full OpenAPI 3.0 specification: [docs/openapi.yaml](./docs/openapi.yaml)
 | GET | `/api/v1/accounts/{id}/journal` | Double-entry journal entries + debit/credit totals |
 | POST | `/api/v1/payments` | Idempotent debit (`Idempotency-Key` header) |
 | PATCH | `/api/v1/accounts/{id}/status` | Block / unblock account (**admin auth required**) |
-| GET | `/api/v1/audit` | Audit trail |
+| GET | `/api/v1/audit` | Audit trail, bounded & filterable (**admin auth required**) |
 | GET | `/api/v1/admin/reconcile` | Reconcile cached balances vs. `ledger_lines` (**admin auth required**) |
 | POST | `/api/v1/admin/outbox/{id}/replay` | Requeue a `DEAD_LETTER` outbox event to `PENDING` (**admin auth required**) |
 
@@ -153,7 +153,7 @@ Payment errors return JSON `{ "error": "..." }`: **400** for invalid amount (`<=
 
 ## Security
 
-Administrative routes (`GET /api/v1/admin/reconcile`, `POST /api/v1/admin/outbox/{id}/replay`, and `PATCH /api/v1/accounts/{id}/status`) are protected by `X-Admin-Api-Key`:
+Administrative routes (`GET /api/v1/audit`, `GET /api/v1/admin/reconcile`, `GET /api/v1/admin/outbox`, `POST /api/v1/admin/outbox/{id}/replay`, and `PATCH /api/v1/accounts/{id}/status`) are protected by `X-Admin-Api-Key`:
 
 - **Fail-closed default:** When `OPENPAY_ADMIN_API_KEY` is unset, the backend logs a warning and rejects administrative requests with **`503 Service Unavailable`** unless `OPENPAY_ALLOW_INSECURE_ADMIN=true` is explicitly set for local development or demos.
 - **Constant-time verification:** When `OPENPAY_ADMIN_API_KEY` is configured, requests without a key receive **`401 Unauthorized`**, invalid keys receive **`403 Forbidden`**, and keys are verified using SHA-256 + `MessageDigest.isEqual` to avoid leaking key bytes or length via timing.

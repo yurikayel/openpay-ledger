@@ -17,6 +17,7 @@ import type {
   Account,
   AccountDiscrepancy,
   AuditEvent,
+  AuditQueryOptions,
   OutboxEvent,
   OutboxEventList,
   OutboxEventStatus,
@@ -29,6 +30,7 @@ export type {
   Account,
   AccountDiscrepancy,
   AuditEvent,
+  AuditQueryOptions,
   OutboxEvent,
   OutboxEventList,
   OutboxEventStatus,
@@ -72,8 +74,11 @@ export class ApiService {
     );
   }
 
-  listAudit(): Observable<AuditEvent[]> {
-    return this.http.get<AuditEvent[]>(buildAuditUrl(this.base));
+  listAudit(options: AuditQueryOptions = {}): Observable<AuditEvent[]> {
+    return this.http.get<AuditEvent[]>(
+      buildAuditUrl(this.base, options),
+      { headers: this.adminHeaders() },
+    );
   }
 
   reconcile(): Observable<ReconciliationReport> {

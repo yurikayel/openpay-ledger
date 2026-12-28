@@ -16,6 +16,12 @@ export interface AuditEvent {
   createdAtIso: string;
 }
 
+export interface AuditQueryOptions {
+  limit?: number;
+  actor?: string;
+  action?: string;
+}
+
 export interface AccountDiscrepancy {
   accountId: string;
   cachedBalanceCents: number;

@@ -6,6 +6,7 @@ import outboxControllerMod from '../dist/out-tsc/spec/outbox-controller.js';
 const {
   ADMIN_API_KEY_HEADER,
   AdminApiKeyStore,
+  DEFAULT_AUDIT_LIMIT,
   DEFAULT_OUTBOX_LIMIT,
   OUTBOX_STATUS_OPTIONS,
   buildAccountStatusUrl,
@@ -16,9 +17,12 @@ const {
   buildOutboxReplayUrl,
   buildReconcileUrl,
   canReplayOutboxEvent,
+  clampPageLimit,
   extractErrorMessage,
+  extractHttpStatus,
   formatCents,
   getOutboxEmptyMessage,
+  isAdminAuthErrorStatus,
   isValidUuid,
 } = adminClient;
 
@@ -95,6 +99,18 @@ describe('URL builders', () => {
     const base = 'http://localhost:8080///';
     assert.equal(buildAccountsUrl(base), 'http://localhost:8080/api/v1/accounts');
     assert.equal(buildAuditUrl(base), 'http://localhost:8080/api/v1/audit');
+    assert.equal(
+      buildAuditUrl(base, { limit: DEFAULT_AUDIT_LIMIT }),
+      `http://localhost:8080/api/v1/audit?limit=${DEFAULT_AUDIT_LIMIT}`,
+    );
+    assert.equal(
+      buildAuditUrl(base, { limit: 999, actor: ' admin:api-key:ops ', action: ' BLOCK ' }),
+      'http://localhost:8080/api/v1/audit?limit=200&actor=admin%3Aapi-key%3Aops&action=BLOCK',
+    );
+    assert.equal(
+      buildAuditUrl(base, { limit: -5, actor: '   ', action: '' }),
+      'http://localhost:8080/api/v1/audit?limit=1',
+    );
     assert.equal(buildReconcileUrl(base), 'http://localhost:8080/api/v1/admin/reconcile');
     assert.equal(
       buildAccountStatusUrl(base, ' 11111111-2222-3333-4444-555555555555 '),
@@ -269,6 +285,29 @@ describe('OutboxController (listing, filter, empty state, and replay flow)', () 
     assert.equal(controller.replayError, 'HTTP 409: Event is no longer DEAD_LETTER');
     assert.equal(reconcileRefreshes, 0);
     assert.equal(controller.events.length, 1);
+  });
+});
+
+describe('audit helpers (auth gating and limit clamping)', () => {
+  it('clamps page limits safely within bounds', () => {
+    assert.equal(clampPageLimit(undefined, 50, 200), 50);
+    assert.equal(clampPageLimit(0, 50, 200), 50);
+    assert.equal(clampPageLimit(Number.NaN, 50, 200), 50);
+    assert.equal(clampPageLimit(-10, 50, 200), 1);
+    assert.equal(clampPageLimit(250, 50, 200), 200);
+    assert.equal(clampPageLimit(25.9, 50, 200), 25);
+  });
+
+  it('classifies admin auth error statuses and extracts HTTP status safely', () => {
+    assert.equal(isAdminAuthErrorStatus(401), true);
+    assert.equal(isAdminAuthErrorStatus(403), true);
+    assert.equal(isAdminAuthErrorStatus(503), true);
+    assert.equal(isAdminAuthErrorStatus(400), false);
+    assert.equal(isAdminAuthErrorStatus(500), false);
+    assert.equal(isAdminAuthErrorStatus(null), false);
+    assert.equal(extractHttpStatus({ status: 401 }), 401);
+    assert.equal(extractHttpStatus({ status: '401' }), null);
+    assert.equal(extractHttpStatus(null), null);
   });
 });
 

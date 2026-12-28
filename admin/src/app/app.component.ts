@@ -10,11 +10,14 @@ import {
   ReconciliationReport,
 } from './api.service';
 import {
+  DEFAULT_AUDIT_LIMIT,
   OUTBOX_STATUS_OPTIONS,
   canReplayOutboxEvent,
   extractErrorMessage,
+  extractHttpStatus,
   formatCents,
   getOutboxEmptyMessage,
+  isAdminAuthErrorStatus,
   isValidUuid,
 } from './admin-client';
 import { OutboxController } from './outbox-controller';
@@ -220,21 +223,33 @@ import { OutboxController } from './outbox-controller';
         </tbody>
       </table>
 
-      <h2>Audit log</h2>
-      <p *ngIf="!loading && audit.length === 0">No audit events yet.</p>
-      <table *ngIf="audit.length > 0">
-        <thead>
-          <tr><th>When</th><th>Actor</th><th>Action</th><th>Entity</th></tr>
-        </thead>
-        <tbody>
-          <tr *ngFor="let e of audit">
-            <td>{{ e.createdAtIso }}</td>
-            <td>{{ e.actor }}</td>
-            <td>{{ e.action }}</td>
-            <td>{{ e.entityType }} {{ e.entityId }}</td>
-          </tr>
-        </tbody>
-      </table>
+      <section class="panel">
+        <div class="panel-header">
+          <h2>Audit log</h2>
+          <button (click)="loadAudit()" class="secondary" [disabled]="auditLoading">
+            {{ auditLoading ? 'Loading…' : 'Refresh' }}
+          </button>
+        </div>
+        <p class="error" *ngIf="auditError">{{ auditError }}</p>
+        <p class="muted" *ngIf="!auditHasLoaded && !auditLoading && !auditError">
+          Apply an <code>X-Admin-Api-Key</code> above or click <strong>Refresh</strong> to load audit events (up to {{ auditLimit }} most recent).
+        </p>
+        <p *ngIf="auditLoading">Loading audit events…</p>
+        <p class="muted" *ngIf="auditHasLoaded && !auditLoading && audit.length === 0">No audit events yet.</p>
+        <table *ngIf="audit.length > 0">
+          <thead>
+            <tr><th>When</th><th>Actor</th><th>Action</th><th>Entity</th></tr>
+          </thead>
+          <tbody>
+            <tr *ngFor="let e of audit">
+              <td>{{ e.createdAtIso }}</td>
+              <td>{{ e.actor }}</td>
+              <td>{{ e.action }}</td>
+              <td>{{ e.entityType }} {{ e.entityId }}</td>
+            </tr>
+          </tbody>
+        </table>
+      </section>
     </main>
   `,
 })
@@ -248,8 +263,12 @@ export class AppComponent implements OnInit {
     refreshAudit: () => this.loadAudit(),
   });
 
+  readonly auditLimit = DEFAULT_AUDIT_LIMIT;
   accounts: Account[] = [];
   audit: AuditEvent[] = [];
+  auditLoading = false;
+  auditError = '';
+  auditHasLoaded = false;
   error = '';
   loading = false;
   busyId: string | null = null;
@@ -282,13 +301,18 @@ export class AppComponent implements OnInit {
     this.apiKeyInput = '';
     this.error = '';
     this.reconcileError = '';
+    this.auditError = '';
     this.outbox.clearMessages();
+    this.loadAudit();
     void this.outbox.load();
   }
 
   clearApiKey(): void {
     this.api.clearAdminApiKey();
     this.apiKeyInput = '';
+    this.audit = [];
+    this.auditError = '';
+    this.auditHasLoaded = false;
   }
 
   onOutboxFilterChange(event: Event): void {
@@ -313,16 +337,31 @@ export class AppComponent implements OnInit {
         this.loading = false;
       },
     });
-    this.loadAudit();
+    if (this.hasApiKey || this.auditHasLoaded) {
+      this.loadAudit();
+    }
     if (this.hasApiKey || this.outbox.hasLoaded) {
       void this.outbox.load();
     }
   }
 
   loadAudit(): void {
-    this.api.listAudit().subscribe({
-      next: (a) => (this.audit = a),
-      error: (e) => (this.error = extractErrorMessage(e, 'Failed to load audit')),
+    this.auditLoading = true;
+    this.auditError = '';
+    this.api.listAudit({ limit: this.auditLimit }).subscribe({
+      next: (a) => {
+        this.audit = a;
+        this.auditHasLoaded = true;
+        this.auditLoading = false;
+      },
+      error: (e) => {
+        if (isAdminAuthErrorStatus(extractHttpStatus(e))) {
+          this.audit = [];
+          this.auditHasLoaded = false;
+        }
+        this.auditError = extractErrorMessage(e, 'Failed to load audit');
+        this.auditLoading = false;
+      },
     });
   }
 

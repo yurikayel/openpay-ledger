@@ -148,7 +148,7 @@ Formal contract: [openapi.yaml](./openapi.yaml) (verified against `Routes.kt` by
 | `GET` | `/api/v1/accounts/{id}/statement` | Public | Account transactions (newest first) |
 | `GET` | `/api/v1/accounts/{id}/journal` | Public | Double-entry journal entries and totals |
 | `POST` | `/api/v1/payments` | Public | Atomic idempotent debit (`Idempotency-Key`, `X-Request-Id`) |
-| `GET` | `/api/v1/audit` | Public | Audit trail (newest first) |
+| `GET` | `/api/v1/audit` | `X-Admin-Api-Key` | Audit trail (newest first, bounded & filterable) |
 | `PATCH` | `/api/v1/accounts/{id}/status` | `X-Admin-Api-Key` | Block/unblock account (audited) |
 | `GET` | `/api/v1/admin/reconcile` | `X-Admin-Api-Key` | Reconcile cached balances vs. `ledger_lines` |
 | `POST` | `/api/v1/admin/outbox/{id}/replay` | `X-Admin-Api-Key` | Requeue `DEAD_LETTER` event to `PENDING` (audited) |

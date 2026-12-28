@@ -7,7 +7,8 @@ Security fixes apply to the default branch (`master`) of this repository. This p
 ## Security Controls
 
 ### Fail-Closed Administrative Authentication
-- Administrative endpoints (`GET /api/v1/admin/reconcile`, `POST /api/v1/admin/outbox/{id}/replay`, and `PATCH /api/v1/accounts/{id}/status`) require `X-Admin-Api-Key`.
+- Administrative endpoints (`GET /api/v1/audit`, `GET /api/v1/admin/reconcile`, `GET /api/v1/admin/outbox`, `POST /api/v1/admin/outbox/{id}/replay`, and `PATCH /api/v1/accounts/{id}/status`) require `X-Admin-Api-Key`.
+- `GET /api/v1/audit` is bounded (`limit` `1..200`, default `50`) and strictly validates optional exact-match `actor` / `action` filters against duplicate, blank, oversized, or disallowed characters (`400 Bad Request`).
 - When `OPENPAY_ADMIN_API_KEY` is unset, the backend **fails closed** and returns `503 Service Unavailable` unless `OPENPAY_ALLOW_INSECURE_ADMIN=true` is explicitly configured for local development.
 - Keys are verified in constant time using SHA-256 digests and `MessageDigest.isEqual` to avoid leaking key contents or length via timing differences.
 - Optional `X-Admin-Actor` values are sanitized to `[A-Za-z0-9._:@-]` and capped at 64 characters before being persisted in `audit_events`.
