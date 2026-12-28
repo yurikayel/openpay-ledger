@@ -103,7 +103,7 @@ di/             kotlin-inject components (expect/actual engines)
 
 ### Security (`AdminAuth.kt`)
 
-- Protected routes: `POST /api/v1/payments/{id}/refund`, `PATCH /api/v1/accounts/{id}/status`, `GET /api/v1/audit`, `GET /api/v1/admin/reconcile`, `GET /api/v1/admin/outbox`, and `POST /api/v1/admin/outbox/{id}/replay`.
+- Protected routes: `GET /api/v1/payments/{id}`, `POST /api/v1/payments/{id}/refund`, `PATCH /api/v1/accounts/{id}/status`, `GET /api/v1/audit`, `GET /api/v1/admin/reconcile`, `GET /api/v1/admin/outbox`, and `POST /api/v1/admin/outbox/{id}/replay`.
 - **Fail-closed default:** If `OPENPAY_ADMIN_API_KEY` is unset, admin requests return `503 Service Unavailable` unless `OPENPAY_ALLOW_INSECURE_ADMIN=true` is explicitly enabled for local development.
 - **Constant-time verification:** Provided `X-Admin-Api-Key` headers are compared via SHA-256 digests and `MessageDigest.isEqual` (`401` when missing/blank, `403` when invalid).
 - **Audit actor attribution:** Optional `X-Admin-Actor` is sanitized to `[A-Za-z0-9._:@-]` and capped at 64 characters before recording in `audit_events`.
@@ -134,7 +134,7 @@ di/             kotlin-inject components (expect/actual engines)
 
 ## Admin Backoffice (`admin/`)
 
-- Standalone Angular components communicating over `HttpClient` with REST endpoints (`/api/v1/accounts`, `/api/v1/accounts/{id}/status`, `/api/v1/audit`, `/api/v1/admin/reconcile`, `/api/v1/admin/outbox/{id}/replay`).
+- Standalone Angular components communicating over `HttpClient` with REST endpoints (`/api/v1/accounts`, `/api/v1/accounts/{id}/status`, `/api/v1/payments/{id}`, `/api/v1/payments/{id}/refund`, `/api/v1/audit`, `/api/v1/admin/reconcile`, `/api/v1/admin/outbox`, `/api/v1/admin/outbox/{id}/replay`).
 - `AdminApiKeyStore` (`admin/src/app/admin-client.ts`) holds `X-Admin-Api-Key` strictly **in memory** for the current tab session and never writes it to `localStorage`, `sessionStorage`, or cookies.
 
 ## REST Endpoints Summary
@@ -150,6 +150,7 @@ Formal contract: [openapi.yaml](./openapi.yaml) (verified against `Routes.kt` by
 | `GET` | `/api/v1/accounts/{id}/statement` | Public | Account transactions (newest first) |
 | `GET` | `/api/v1/accounts/{id}/journal` | Public | Double-entry journal entries and totals |
 | `POST` | `/api/v1/payments` | Public | Atomic idempotent debit (`Idempotency-Key`, `X-Request-Id`) |
+| `GET` | `/api/v1/payments/{id}` | `X-Admin-Api-Key` | Payment summary lookup (no `idempotencyKey`) |
 | `POST` | `/api/v1/payments/{id}/refund` | `X-Admin-Api-Key` | Atomic idempotent compensating refund (audited, `PAYMENT_REFUNDED` outbox) |
 | `GET` | `/api/v1/audit` | `X-Admin-Api-Key` | Audit trail (newest first, bounded & filterable) |
 | `PATCH` | `/api/v1/accounts/{id}/status` | `X-Admin-Api-Key` | Block/unblock account (audited) |

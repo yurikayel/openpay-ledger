@@ -6,6 +6,10 @@ th, td { border-bottom: 1px solid #334155; padding: 10px; text-align: left; }
 button { background: #2563eb; color: white; border: none; padding: 6px 12px; border-radius: 6px; cursor: pointer; }
 button:disabled { opacity: 0.55; cursor: not-allowed; }
 button.secondary { background: #475569; }
+button.danger { background: #b91c1c; }
+.detail-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 8px 16px; margin: 12px 0; font-size: 0.92em; }
+.detail-grid dt { color: #94a3b8; font-size: 0.8em; margin-bottom: 2px; }
+.detail-grid dd { margin: 0; word-break: break-all; }
 input, select { background: #0f172a; color: #e2e8f0; border: 1px solid #475569; border-radius: 6px; padding: 6px 10px; }
 input { flex: 1; min-width: 220px; }
 code { background: #1e293b; padding: 1px 5px; border-radius: 4px; font-size: 0.9em; }

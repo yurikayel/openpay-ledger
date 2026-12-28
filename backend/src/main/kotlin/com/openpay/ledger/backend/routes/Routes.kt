@@ -130,6 +130,14 @@ fun Route.configurePaymentRoutes(
         val key = call.request.headers["Idempotency-Key"]
         call.respond(payments.pay(request, key, requestId = call.callId))
     }
+    get("/api/v1/payments/{id}") {
+        call.authorizeAdmin(adminAuthConfig) ?: return@get
+        val paymentId = parseUuidOrNull(call.parameters["id"])
+            ?: return@get call.respond(HttpStatusCode.BadRequest, ApiError("Invalid payment id"))
+        val summary = payments.findSummary(paymentId)
+            ?: return@get call.respond(HttpStatusCode.NotFound, ApiError("Payment not found"))
+        call.respond(HttpStatusCode.OK, summary)
+    }
     post("/api/v1/payments/{id}/refund") {
         val actor = call.authorizeAdmin(adminAuthConfig) ?: return@post
         val paymentId = parsePaymentUuid(call.parameters["id"], metrics)
@@ -145,17 +153,21 @@ fun Route.configurePaymentRoutes(
 
 private data class ParsedRefundBody(val request: RefundRequestDto?)
 
-private fun parsePaymentUuid(rawId: String?, metrics: LedgerMetrics?): UUID? {
-    if (rawId.isNullOrBlank()) {
-        metrics?.recordRefundOutcome(RefundOutcomeMetric.INVALID)
-        return null
-    }
+private fun parseUuidOrNull(rawId: String?): UUID? {
+    if (rawId.isNullOrBlank()) return null
     return try {
         UUID.fromString(rawId)
     } catch (_: IllegalArgumentException) {
-        metrics?.recordRefundOutcome(RefundOutcomeMetric.INVALID)
         null
     }
+}
+
+private fun parsePaymentUuid(rawId: String?, metrics: LedgerMetrics?): UUID? {
+    val parsed = parseUuidOrNull(rawId)
+    if (parsed == null) {
+        metrics?.recordRefundOutcome(RefundOutcomeMetric.INVALID)
+    }
+    return parsed
 }
 
 private val refundJson = Json { ignoreUnknownKeys = true; isLenient = true }

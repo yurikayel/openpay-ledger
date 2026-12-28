@@ -1,6 +1,7 @@
 import type { AuditQueryOptions, OutboxEventStatus, OutboxStatusFilter } from './models';
 
 export const ADMIN_API_KEY_HEADER = 'X-Admin-Api-Key';
+export const IDEMPOTENCY_KEY_HEADER = 'Idempotency-Key';
 export const DEFAULT_AUDIT_LIMIT = 50;
 export const MAX_AUDIT_LIMIT = 200;
 export const DEFAULT_OUTBOX_LIMIT = 50;
@@ -119,6 +120,68 @@ export function buildOutboxListUrl(
 
 export function buildOutboxReplayUrl(baseUrl: string, eventId: string): string {
   return `${normalizeBaseUrl(baseUrl)}/api/v1/admin/outbox/${encodeURIComponent(eventId.trim())}/replay`;
+}
+
+export function buildPaymentLookupUrl(baseUrl: string, paymentId: string): string {
+  return `${normalizeBaseUrl(baseUrl)}/api/v1/payments/${encodeURIComponent(paymentId.trim())}`;
+}
+
+export function buildPaymentRefundUrl(baseUrl: string, paymentId: string): string {
+  return `${normalizeBaseUrl(baseUrl)}/api/v1/payments/${encodeURIComponent(paymentId.trim())}/refund`;
+}
+
+export function buildRefundHeaders(
+  apiKey: string | null | undefined,
+  idempotencyKey: string,
+): Record<string, string> {
+  const headers = buildAdminHeaders(apiKey);
+  const trimmedKey = idempotencyKey.trim();
+  if (trimmedKey) {
+    headers[IDEMPOTENCY_KEY_HEADER] = trimmedKey;
+  }
+  return headers;
+}
+
+export function canRefundPayment(
+  payment: { type: string; status: string } | null | undefined,
+): boolean {
+  return Boolean(payment && payment.type === 'DEBIT' && payment.status === 'COMPLETED');
+}
+
+export function generateIdempotencyKey(): string {
+  const cryptoRef = (globalThis as { crypto?: { randomUUID?: () => string; getRandomValues?: (arr: Uint8Array) => Uint8Array } }).crypto;
+  if (cryptoRef && typeof cryptoRef.randomUUID === 'function') {
+    return cryptoRef.randomUUID();
+  }
+  if (cryptoRef && typeof cryptoRef.getRandomValues === 'function') {
+    const bytes = new Uint8Array(16);
+    cryptoRef.getRandomValues(bytes);
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+  }
+  return `refund-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
+}
+
+const ADMIN_HTTP_FALLBACK_MESSAGES: Readonly<Record<number, string>> = {
+  401: 'HTTP 401: Missing X-Admin-Api-Key header.',
+  403: 'HTTP 403: Invalid X-Admin-Api-Key header.',
+  404: 'HTTP 404: Payment not found.',
+  409: 'HTTP 409: Refund conflict (payment already refunded or not refundable).',
+  503: 'HTTP 503: Admin authentication is not configured (fail-closed).',
+};
+
+export function formatRefundErrorMessage(err: unknown, fallback: string): string {
+  const detailed = extractErrorMessage(err, '');
+  if (detailed.startsWith('HTTP ')) {
+    return detailed;
+  }
+  const status = extractHttpStatus(err);
+  if (status !== null && status in ADMIN_HTTP_FALLBACK_MESSAGES) {
+    return ADMIN_HTTP_FALLBACK_MESSAGES[status];
+  }
+  return detailed || fallback;
 }
 
 export function canReplayOutboxEvent(event: { status: OutboxEventStatus }): boolean {
