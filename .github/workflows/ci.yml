@@ -24,8 +24,8 @@ jobs:
       - name: Compile backend
         run: ./gradlew :backend:compileKotlin :backend:test --no-daemon
 
-      - name: Compile and test shared (desktop + Android + WasmJs)
-        run: ./gradlew :shared:compileKotlinDesktop :shared:desktopTest :shared:compileDebugKotlinAndroid :shared:compileKotlinWasmJs --no-daemon
+      - name: Compile and test shared (desktop + Android + WasmJs) and webApp (WasmJs)
+        run: ./gradlew :shared:compileKotlinDesktop :shared:desktopTest :shared:compileDebugKotlinAndroid :shared:compileKotlinWasmJs :webApp:compileKotlinWasmJs --no-daemon
 
       - name: Build Android debug APK
         run: ./gradlew :androidApp:assembleDebug --no-daemon

@@ -3,7 +3,7 @@
 [![CI](https://github.com/yurikayel/openpay-ledger/actions/workflows/ci.yml/badge.svg)](https://github.com/yurikayel/openpay-ledger/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 
-Transactional digital wallet and **double-entry ledger** monorepo showcasing **JVM/Kotlin backend engineering** (ACID conditional debits, append-only double-entry bookkeeping, `FOR UPDATE SKIP LOCKED` outbox worker, HMAC-SHA256 webhooks, OpenAPI 3.0, and real **PostgreSQL 16** CI) paired with **KMP Compose** clients, **kotlin-inject**, **Room**, and an **Angular** admin backoffice.
+Transactional digital wallet and **double-entry ledger** monorepo showcasing **JVM/Kotlin backend engineering** (ACID conditional debits, append-only double-entry bookkeeping, compensating refunds, `FOR UPDATE SKIP LOCKED` outbox worker, HMAC-SHA256 webhooks, OpenAPI 3.0 contract checks, and real **PostgreSQL 16** CI) paired with **KMP Compose** clients (`android`, `desktop`, `wasmJs` with `roomMain` isolation), **kotlin-inject**, **Room**, and an **Angular** admin backoffice.
 
 Fictional domain demonstrating modular client-server architecture, transactional outbox, and idempotent payment processing.
 
@@ -57,12 +57,31 @@ flowchart LR
 
 ## Backend JVM/Kotlin Highlights
 
-- **ACID Double-Entry Bookkeeping:** Every payment (`pay`) and credit/adjustment (`credit`) writes an immutable, append-only `journal_entries` row and balanced `ledger_lines` (`DEBIT`/`CREDIT`, `amount_cents > 0`) in the **same** database transaction, enforcing `SUM(debit) == SUM(credit)` in application code (`UnbalancedJournalException`) and blocking `UPDATE`/`DELETE` via PostgreSQL triggers in `init.sql`.
+- **ACID Double-Entry Bookkeeping & Compensating Refunds:** Every payment (`pay`), credit/adjustment (`credit`), and idempotent compensating refund (`POST /api/v1/payments/{id}/refund`) writes an immutable, append-only `journal_entries` row and balanced `ledger_lines` (`DEBIT`/`CREDIT`, `amount_cents > 0`) in the **same** database transaction, enforcing `SUM(debit) == SUM(credit)` in application code (`UnbalancedJournalException`) and blocking `UPDATE`/`DELETE` via PostgreSQL triggers. Refunds atomically transition `COMPLETED -> REFUNDED`, reverse balances (`DEBIT merchant-clearing`, `CREDIT account`), and emit `PAYMENT_REFUNDED` outbox and audit events.
 - **Atomic Conditional Debit & Idempotency:** Conditional `UPDATE accounts SET balance = balance - ? WHERE id = ? AND status = 'ACTIVE' AND balance >= ?` prevents overdrafts and lost updates under concurrent contention. `Idempotency-Key` enforces payload consistency (`409 Conflict` on mismatch) and resolves `SQLState 23505` races cleanly.
 - **Transactional Outbox with `FOR UPDATE SKIP LOCKED`:** `OutboxRepository.fetchPending` and `claimPending` use PostgreSQL `FOR UPDATE SKIP LOCKED` with lease expiration (`OUTBOX_LEASE_SECONDS`) for safe multi-replica claiming, while falling back cleanly to Exposed DSL on H2 for zero-Docker local tests.
 - **Wired `WebhookDispatcher` & HMAC-SHA256:** `OutboxWorker` runs optionally in `Application.kt` when `OUTBOX_WORKER_ENABLED=true` (default `false`), delivering signed webhooks via `KtorWebhookTransport` (`X-OpenPay-Signature: sha256=<hex>`, constant-time verification via `MessageDigest.isEqual`), deterministic exponential backoff, DLQ transitions, and graceful shutdown on `ApplicationStopped`.
-- **Real Readiness Probe, Observability & OpenAPI Spec:** `GET /health` executes `SELECT 1` and returns `503` when the database is unavailable. `GET /metrics` exposes Micrometer + Prometheus metrics (`openpay_payments_total`, `openpay_credits_total`, `openpay_outbox_pending`, `openpay_outbox_dlq`). REST contracts and error responses (`400`/`409`/`503`) are formally specified in [docs/openapi.yaml](./docs/openapi.yaml).
-- **Flyway Versioned Migrations & Real PostgreSQL 16 CI:** `DatabaseFactory` runs Flyway (`V1__baseline.sql`, `V2__double_entry.sql`) automatically on PostgreSQL startup while keeping zero-Docker H2 `SchemaUtils.create` for local tests. The `backend-postgres` GitHub Actions job validates the full backend suite (including Flyway history and append-only trigger immutability) against a live `postgres:16` service container.
+- **Real Readiness Probe, Observability & Contract Sync:** `GET /health` executes `SELECT 1` and returns `503` when the database is unavailable. `GET /metrics` exposes Micrometer + Prometheus metrics (`openpay_payments_total`, `openpay_refunds_total`, `openpay_credits_total`, `openpay_outbox_pending`, `openpay_outbox_dlq`, `openpay_outbox_replayed_total`). REST contracts and error responses (`400`/`401`/`403`/`404`/`409`/`503`) are formally specified in [docs/openapi.yaml](./docs/openapi.yaml) and verified across `14` routes by `scripts/check_contracts.py` in CI.
+- **Flyway Versioned Migrations & Real PostgreSQL 16 CI:** `DatabaseFactory` runs Flyway (`V1__baseline.sql`, `V2__double_entry.sql`, `V3__compensating_refunds.sql`) automatically on PostgreSQL startup while keeping zero-Docker H2 `SchemaUtils.create` for local tests. The `backend-postgres` GitHub Actions job validates the full backend suite (including Flyway history and append-only trigger immutability) against a live `postgres:16` service container.
+
+## KMP 3-Target Build Matrix
+
+Room and `BundledSQLiteDriver` are isolated into the shared `roomMain` hierarchy source set (`android` + `desktop`) so `wasmJs` compiles cleanly without Android/JVM SQLite dependencies.
+
+| Target | Module | Local Store | CI Verification |
+| --- | --- | --- | --- |
+| Android (`android`) | `shared` + `androidApp` | `RoomLocalStore` (`roomMain`, `offline_queue_snapshots`, `MIGRATION_1_2`) | `:shared:compileDebugKotlinAndroid`, `:androidApp:assembleDebug` |
+| Desktop JVM (`desktop`) | `shared` + `desktopApp` | `RoomLocalStore` (`roomMain`, `BundledSQLiteDriver`, `MIGRATION_1_2`) | `:shared:compileKotlinDesktop`, `:shared:desktopTest` |
+| Web Wasm (`wasmJs`) | `shared` + `webApp` | `MemoryLocalStore` fallback (in-memory, remote-only MVP) | `:shared:compileKotlinWasmJs`, `:webApp:compileKotlinWasmJs` |
+
+## Current Test Suite
+
+| Module | Command | Tests | Notes |
+| --- | --- | --- | --- |
+| `backend/` | `./gradlew :backend:test` | **79** tests (18 suites) | 78 run on H2 + 1 Postgres-only `FlywayMigrationTest` (all 79 run in `backend-postgres` CI) |
+| `shared/` | `./gradlew :shared:desktopTest` | **14** tests (3 suites) | 12 in `commonTest` (`OfflinePaymentQueueTest`, `PaymentRepositoryImplTest`) + 2 in `desktopTest` (`RoomMigrationAndPersistenceTest`) |
+| `admin/` | `cd admin && npm test` | **25** tests (10 suites) | `AdminApiKeyStore`, URL/header builders, `OutboxController`, `RefundController`, audit/error helpers |
+| Contracts | `python3 scripts/check_contracts.py` | **14** routes | Enforces parity across `Routes.kt`, `openapi.yaml`, `public-api-contract.md`, `architecture.md`, and `k6_ledger.js` |
 
 ## Stack
 
@@ -116,10 +135,14 @@ Optional tuning: `OUTBOX_POLL_INTERVAL_MS` (default `5000`), `OUTBOX_BATCH_SIZE`
 
 ```bash
 # Windows
-.\gradlew.bat :backend:test :shared:desktopTest --no-daemon
+.\gradlew.bat :backend:test :shared:desktopTest :shared:compileKotlinWasmJs :webApp:compileKotlinWasmJs --no-daemon
+python scripts/check_contracts.py
+cd admin && npm test
 
 # macOS / Linux
-./gradlew :backend:test :shared:desktopTest --no-daemon
+./gradlew :backend:test :shared:desktopTest :shared:compileKotlinWasmJs :webApp:compileKotlinWasmJs --no-daemon
+python3 scripts/check_contracts.py
+cd admin && npm test
 ```
 
 To run backend tests against PostgreSQL 16 locally, set `OPENPAY_TEST_JDBC_URL`, `OPENPAY_TEST_JDBC_USER`, and `OPENPAY_TEST_JDBC_PASSWORD`.
@@ -144,23 +167,26 @@ Full OpenAPI 3.0 specification: [docs/openapi.yaml](./docs/openapi.yaml)
 | GET | `/api/v1/accounts/{id}/statement` | Transaction list (newest first) |
 | GET | `/api/v1/accounts/{id}/journal` | Double-entry journal entries + debit/credit totals |
 | POST | `/api/v1/payments` | Idempotent debit (`Idempotency-Key` header) |
+| GET | `/api/v1/payments/{id}` | Payment summary lookup without `idempotencyKey` (**admin auth required**) |
+| POST | `/api/v1/payments/{id}/refund` | Idempotent compensating refund (`Idempotency-Key`, **admin auth required**) |
 | PATCH | `/api/v1/accounts/{id}/status` | Block / unblock account (**admin auth required**) |
 | GET | `/api/v1/audit` | Audit trail, bounded & filterable (**admin auth required**) |
 | GET | `/api/v1/admin/reconcile` | Reconcile cached balances vs. `ledger_lines` (**admin auth required**) |
+| GET | `/api/v1/admin/outbox` | Outbox event summaries, bounded & status-filterable (**admin auth required**) |
 | POST | `/api/v1/admin/outbox/{id}/replay` | Requeue a `DEAD_LETTER` outbox event to `PENDING` (**admin auth required**) |
 
-Payment errors return JSON `{ "error": "..." }`: **400** for invalid amount (`<= 0`), blank idempotency key, blocked accounts, insufficient funds, or missing accounts; **409 Conflict** when an `Idempotency-Key` is reused with different parameters; **503** when the database is unavailable.
+Payment errors return JSON `{ "error": "..." }`: **400** for invalid amount (`<= 0`), blank idempotency key, blocked accounts, insufficient funds, or missing accounts; **409 Conflict** when an `Idempotency-Key` is reused with different parameters (or a payment is already refunded / non-refundable); **503** when the database is unavailable.
 
 ## Security
 
-Administrative routes (`GET /api/v1/audit`, `GET /api/v1/admin/reconcile`, `GET /api/v1/admin/outbox`, `POST /api/v1/admin/outbox/{id}/replay`, and `PATCH /api/v1/accounts/{id}/status`) are protected by `X-Admin-Api-Key`:
+Administrative routes (`GET /api/v1/payments/{id}`, `POST /api/v1/payments/{id}/refund`, `GET /api/v1/audit`, `GET /api/v1/admin/reconcile`, `GET /api/v1/admin/outbox`, `POST /api/v1/admin/outbox/{id}/replay`, and `PATCH /api/v1/accounts/{id}/status`) are protected by `X-Admin-Api-Key`:
 
 - **Fail-closed default:** When `OPENPAY_ADMIN_API_KEY` is unset, the backend logs a warning and rejects administrative requests with **`503 Service Unavailable`** unless `OPENPAY_ALLOW_INSECURE_ADMIN=true` is explicitly set for local development or demos.
 - **Constant-time verification:** When `OPENPAY_ADMIN_API_KEY` is configured, requests without a key receive **`401 Unauthorized`**, invalid keys receive **`403 Forbidden`**, and keys are verified using SHA-256 + `MessageDigest.isEqual` to avoid leaking key bytes or length via timing.
 - **Audit actor attribution:** Mutating admin operations record `admin:api-key` (or `admin:api-key:<sanitized>` when an optional `X-Admin-Actor` header is supplied, stripped to `[A-Za-z0-9._:@-]` and capped at 64 characters). In insecure dev mode, `admin:insecure-dev` is recorded.
 - **Docker Compose dev default:** `docker-compose.yml` sets `OPENPAY_ADMIN_API_KEY=dev-only-change-me` (explicit non-secret example) and `OPENPAY_ALLOW_INSECURE_ADMIN=false`. Override `OPENPAY_ADMIN_API_KEY` in any shared or deployed environment.
 - **Operational routes:** `/health`, `/metrics`, and read-only wallet endpoints remain accessible without the admin key in this demo configuration; restrict `/metrics` at the ingress/network layer in production.
-- **Correlation ID & structured logs:** Every HTTP request validates `X-Request-Id` against `^[A-Za-z0-9._-]{1,64}$` (replacing missing, duplicated, or malformed values with a generated UUID to prevent log injection), echoes it on the response, records structured access logs (`requestId`, `method`, `path`, `status`, `durationMs`) without sensitive headers or payloads, and propagates `requestId` into `payment.completed` outbox event payloads.
+- **Correlation ID & structured logs:** Every HTTP request validates `X-Request-Id` against `^[A-Za-z0-9._-]{1,64}$` (replacing missing, duplicated, or malformed values with a generated UUID to prevent log injection), echoes it on the response, records structured access logs (`requestId`, `method`, `path`, `status`, `durationMs`) without sensitive headers or payloads, and propagates `requestId` into `payment.completed` and `PAYMENT_REFUNDED` outbox event payloads.
 
 See [SECURITY.md](./SECURITY.md) for the full security policy and vulnerability reporting process.
 
@@ -170,8 +196,8 @@ See [SECURITY.md](./SECURITY.md) for the full security policy and vulnerability 
 - **Transactional Outbox vs. dual-write:** `PaymentRepository.pay` commits balance update, transaction row, double-entry journal, and `outbox_events` row (`payment.completed`) atomically. Dual-writing directly to webhooks inside the HTTP handler risks phantom events on rollback or lost events on timeouts.
 - **`Idempotency-Key` semantics:** Resolved from the non-blank `Idempotency-Key` header (falling back to body `idempotencyKey`). Replays must match `(accountId, amountCents, type)` or return `409 Conflict`. Concurrent `23505` races roll back cleanly and re-read the winning transaction.
 - **HMAC-SHA256 webhooks & Dead-Letter Queue (DLQ):** `HmacSigner` signs webhook payloads as `sha256=<hex>` and verifies with constant-time `MessageDigest.isEqual`. `WebhookDispatcher` claims rows via `claimPending` (`FOR UPDATE SKIP LOCKED` on PostgreSQL + lease window), applies deterministic exponential backoff via `RetryPolicy` (`min(maxDelayMs, baseDelayMs * 2^(attempt - 1))`), and transitions exhausted rows to `DEAD_LETTER`.
-- **Offline-first KMP store-and-forward queue:** `OfflinePaymentQueue` in `shared/src/commonMain` uses pure Kotlin (`kotlinx.serialization` + `kotlinx.datetime`) across Android, Desktop, and Wasm with FIFO ordering, `idempotencyKey` deduplication, backoff, DLQ, and `exportJson()`/`importJson()`.
-- **API contract tracking:** Formal REST spec in [docs/openapi.yaml](./docs/openapi.yaml) plus cross-layer contract notes in [docs/public-api-contract.md](./docs/public-api-contract.md).
+- **Offline-first KMP store-and-forward queue:** `OfflinePaymentQueue` in `shared/src/commonMain` is wired into `PaymentRepositoryImpl`, using pure Kotlin (`kotlinx.serialization` + `kotlinx.datetime`) across Android, Desktop, and Wasm with FIFO ordering, `idempotencyKey` deduplication, exponential backoff, DLQ, and `exportJson()`/`importJson()` snapshots persisted to Room (`offline_queue_snapshots`, `MIGRATION_1_2`) on Android/Desktop and `MemoryLocalStore` on Wasm.
+- **API contract tracking:** Formal REST spec in [docs/openapi.yaml](./docs/openapi.yaml) plus cross-layer contract notes in [docs/public-api-contract.md](./docs/public-api-contract.md), verified across `14` routes by `scripts/check_contracts.py`.
 
 ### Load testing with `k6`
 
@@ -189,6 +215,7 @@ SQL migrations live under `backend/src/main/resources/db/migration/` and run aut
 
 - `V1__baseline.sql` — `accounts`, `transactions`, `audit_events`, and `outbox_events` tables plus operational indexes.
 - `V2__double_entry.sql` — `journal_entries`, `ledger_lines`, system contra-account seeds (`treasury` and `merchant-clearing`), and `prevent_ledger_mutation()` triggers enforcing append-only immutability.
+- `V3__compensating_refunds.sql` — extends `transactions.status` check constraint with `REFUNDED` and `journal_entries.entry_type` check constraint with `REFUND`.
 
 Local H2 tests continue to use Exposed `SchemaUtils.create` so `./gradlew :backend:test` works with zero Docker setup. In CI, `backend-postgres` executes Flyway migrations against a real `postgres:16` container and verifies `flyway_schema_history` and trigger enforcement (`FlywayMigrationTest`).
 
@@ -197,6 +224,7 @@ Local H2 tests continue to use Exposed `SchemaUtils.create` so `./gradlew :backe
 The backend installs Ktor `MicrometerMetrics` backed by `PrometheusMeterRegistry` and exposes `GET /metrics` (`text/plain; version=0.0.4; charset=utf-8`) with standard JVM/HTTP meters plus business metrics:
 
 - `openpay_payments_total{outcome="accepted|idempotent|insufficient_funds|conflict|invalid"}` — payment attempts by outcome.
+- `openpay_refunds_total{status="accepted|idempotent|conflict|not_found|invalid"}` — compensating refund attempts by outcome.
 - `openpay_credits_total` — accepted account credit operations.
 - `openpay_outbox_pending` — live count of `PENDING` and retryable `FAILED` outbox rows.
 - `openpay_outbox_dlq` — live count of `DEAD_LETTER` outbox rows.
@@ -204,8 +232,8 @@ The backend installs Ktor `MicrometerMetrics` backed by `PrometheusMeterRegistry
 
 ## How to verify in 60s
 
-1. **Zero-Docker tests (H2):** run `.\gradlew.bat :backend:test :shared:desktopTest --no-daemon` (or `./gradlew` on macOS/Linux).
-2. **Start full stack (PostgreSQL 16 + API):** run `docker compose up -d --build` (runs Flyway `V1` and `V2` automatically).
+1. **Zero-Docker tests (H2 + KMP + contracts + admin):** run `.\gradlew.bat :backend:test :shared:desktopTest :shared:compileKotlinWasmJs :webApp:compileKotlinWasmJs --no-daemon`, `python scripts/check_contracts.py`, and `cd admin && npm test`.
+2. **Start full stack (PostgreSQL 16 + API):** run `docker compose up -d --build` (runs Flyway `V1`–`V3` automatically).
 3. **Check readiness, metrics & reconciliation:**
    ```bash
    curl -s http://localhost:8080/health
