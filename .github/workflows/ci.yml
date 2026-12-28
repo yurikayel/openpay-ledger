@@ -35,10 +35,12 @@ jobs:
         with:
           node-version: '20'
 
-      - name: Build admin
+      - name: Build and test admin
         working-directory: admin
         run: |
           npm install
+          npm run typecheck
+          npm test
           npm run build
 
   backend-postgres:

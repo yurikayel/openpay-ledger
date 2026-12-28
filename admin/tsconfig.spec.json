@@ -1,0 +1,15 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "outDir": "./dist/out-tsc/spec",
+    "rootDir": "./src/app",
+    "module": "CommonJS",
+    "moduleResolution": "node",
+    "importHelpers": false,
+    "types": []
+  },
+  "files": [
+    "src/app/models.ts",
+    "src/app/admin-client.ts"
+  ]
+}
