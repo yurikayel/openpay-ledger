@@ -95,4 +95,49 @@ class OfflinePaymentQueueTest {
         assertEquals("400 Account blocked", updated.lastError)
         assertEquals(0, queue.pendingCount())
     }
+
+    @Test
+    fun retryDeadLettersMovesOnlyDeadLettersToPendingAndResetsBackoff() {
+        val policy = OfflineRetryPolicy(baseDelayMs = 1_000L, maxDelayMs = 10_000L, maxAttempts = 2)
+        val queue = OfflinePaymentQueue(retryPolicy = policy)
+        queue.enqueue(sampleRequest("k-dlq-1"), nowEpochMs = 10L)
+        queue.enqueue(sampleRequest("k-pending"), nowEpochMs = 20L)
+
+        queue.markFailure("k-dlq-1", "503", nowEpochMs = 10L)
+        queue.markFailure("k-dlq-1", "503", nowEpochMs = 1_010L)
+        queue.markFailure("k-pending", "timeout", nowEpochMs = 20L)
+
+        val retriedCount = queue.retryDeadLetters()
+        assertEquals(1, retriedCount)
+        assertEquals(0, queue.retryDeadLetters())
+
+        val items = queue.allItems()
+        val requeued = items.first { it.request.idempotencyKey == "k-dlq-1" }
+        val pending = items.first { it.request.idempotencyKey == "k-pending" }
+
+        assertEquals(QueuedPaymentStatus.PENDING, requeued.status)
+        assertEquals(0, requeued.attemptCount)
+        assertEquals(0L, requeued.nextRetryEpochMs)
+        assertNull(requeued.lastError)
+        assertEquals(1, pending.attemptCount)
+        assertEquals(1_020L, pending.nextRetryEpochMs)
+        assertEquals(listOf("k-dlq-1"), queue.readyBatch(nowEpochMs = 500L).map { it.request.idempotencyKey })
+        assertTrue(queue.deadLetterItems().isEmpty())
+    }
+
+    @Test
+    fun discardDeadLetterRemovesOnlyMatchingDeadLetterEntry() {
+        val queue = OfflinePaymentQueue()
+        queue.enqueue(sampleRequest("k-pending"), nowEpochMs = 10L)
+        queue.enqueue(sampleRequest("k-dlq"), nowEpochMs = 20L)
+        queue.markDeadLetter("k-dlq", "400 blocked")
+
+        assertFalse(queue.discardDeadLetter("missing"))
+        assertFalse(queue.discardDeadLetter("k-pending"))
+        assertTrue(queue.discardDeadLetter("k-dlq"))
+        assertFalse(queue.discardDeadLetter("k-dlq"))
+
+        assertEquals(listOf("k-pending"), queue.allItems().map { it.request.idempotencyKey })
+        assertTrue(queue.deadLetterItems().isEmpty())
+    }
 }

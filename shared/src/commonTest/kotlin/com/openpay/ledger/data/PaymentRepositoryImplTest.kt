@@ -35,6 +35,7 @@ import kotlinx.serialization.json.Json
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -261,5 +262,132 @@ class PaymentRepositoryImplTest {
         assertEquals(0, summary.sentCount)
         assertEquals(1, calls)
         assertEquals(0, queue.pendingCount())
+    }
+
+    @Test
+    fun retryDeadLettersRequeuesPersistsAndFlushesWithExactIdempotencyKey() = runTest {
+        val seenHeaders = mutableListOf<String?>()
+        val seenBodyKeys = mutableListOf<String>()
+        var failBackend = true
+        val api = buildApi { req ->
+            seenHeaders.add(req.headers["Idempotency-Key"])
+            val body = (req.body as TextContent).text
+            seenBodyKeys.add(json.decodeFromString(PaymentRequest.serializer(), body).idempotencyKey)
+            if (failBackend) {
+                respondJson(HttpStatusCode.BadGateway, """{"error":"upstream"}""")
+            } else {
+                respondJson(HttpStatusCode.OK, acceptedBody())
+            }
+        }
+        val local = FakeLocalStore()
+        val policy = OfflineRetryPolicy(baseDelayMs = 1_000L, maxDelayMs = 8_000L, maxAttempts = 2)
+        val queue = OfflinePaymentQueue(retryPolicy = policy)
+        val repo = PaymentRepositoryImpl(api, RecordingAccountRepository(), RecordingStatementRepository(), local, queue)
+
+        assertFailsWith<PaymentQueuedException> { repo.sendPayment(sampleRequest("idem-dlq-retry-1")) }
+        val t0 = queue.allItems().single().enqueuedAtEpochMs
+        assertEquals(1, repo.flushPending(nowEpochMs = t0).retriedCount)
+        assertEquals(1, repo.flushPending(nowEpochMs = t0 + 1_000L).deadLetterCount)
+        assertEquals(OfflineQueueState(pendingCount = 0, deadLetterCount = 1), repo.observeQueueState().first())
+
+        failBackend = false
+        val replaySummary = repo.retryDeadLetters()
+
+        assertEquals(1, replaySummary.sentCount)
+        assertEquals(0, replaySummary.retriedCount)
+        assertEquals(0, replaySummary.deadLetterCount)
+        assertEquals(OfflineQueueState(pendingCount = 0, deadLetterCount = 0), repo.observeQueueState().first())
+        assertEquals(4, seenHeaders.size)
+        assertTrue(seenHeaders.all { it == "idem-dlq-retry-1" })
+        assertTrue(seenBodyKeys.all { it == "idem-dlq-retry-1" })
+        assertTrue(queue.allItems().isEmpty())
+
+        // Subsequent flush must not double-submit.
+        val secondFlush = repo.flushPending()
+        assertEquals(0, secondFlush.sentCount)
+        assertEquals(4, seenHeaders.size)
+    }
+
+    @Test
+    fun retryDeadLettersPersistsRequeuedStateAcrossRepositoryReloadWhenStillDown() = runTest {
+        val local = FakeLocalStore()
+        val downApi = buildApi {
+            respondJson(HttpStatusCode.ServiceUnavailable, """{"error":"down"}""")
+        }
+        val policy = OfflineRetryPolicy(baseDelayMs = 1_000L, maxDelayMs = 8_000L, maxAttempts = 2)
+        val queue1 = OfflinePaymentQueue(retryPolicy = policy)
+        val repo1 = PaymentRepositoryImpl(downApi, RecordingAccountRepository(), RecordingStatementRepository(), local, queue1)
+
+        assertFailsWith<PaymentQueuedException> { repo1.sendPayment(sampleRequest("idem-dlq-persist")) }
+        val t0 = queue1.allItems().single().enqueuedAtEpochMs
+        assertEquals(1, repo1.flushPending(nowEpochMs = t0).retriedCount)
+        assertEquals(1, repo1.flushPending(nowEpochMs = t0 + 1_000L).deadLetterCount)
+
+        val retrySummary = repo1.retryDeadLetters(nowEpochMs = t0 + 2_000L)
+        assertEquals(1, retrySummary.retriedCount)
+        assertEquals(0, retrySummary.deadLetterCount)
+        assertEquals(OfflineQueueState(pendingCount = 1, deadLetterCount = 0), repo1.observeQueueState().first())
+
+        var replayedKey: String? = null
+        val upApi = buildApi { req ->
+            replayedKey = req.headers["Idempotency-Key"]
+            respondJson(HttpStatusCode.OK, acceptedBody())
+        }
+        val repo2 = PaymentRepositoryImpl(
+            upApi,
+            RecordingAccountRepository(),
+            RecordingStatementRepository(),
+            local,
+            OfflinePaymentQueue(retryPolicy = policy),
+        )
+        val reloadFlush = repo2.flushPending(nowEpochMs = t0 + 3_000L)
+        assertEquals(1, reloadFlush.sentCount)
+        assertEquals("idem-dlq-persist", replayedKey)
+        assertEquals(OfflineQueueState(pendingCount = 0, deadLetterCount = 0), repo2.observeQueueState().first())
+    }
+
+    @Test
+    fun discardDeadLetterRemovesPersistsAndRejectsNonDeadLetterOrUnknownKey() = runTest {
+        val local = FakeLocalStore()
+        var failWith503 = true
+        val api = buildApi {
+            if (failWith503) {
+                respondJson(HttpStatusCode.ServiceUnavailable, """{"error":"down"}""")
+            } else {
+                respondJson(HttpStatusCode.OK, acceptedBody())
+            }
+        }
+        val policy = OfflineRetryPolicy(baseDelayMs = 1_000L, maxDelayMs = 8_000L, maxAttempts = 1)
+        val queue1 = OfflinePaymentQueue(retryPolicy = policy)
+        val repo1 = PaymentRepositoryImpl(api, RecordingAccountRepository(), RecordingStatementRepository(), local, queue1)
+
+        assertFailsWith<PaymentQueuedException> { repo1.sendPayment(sampleRequest("idem-dlq-drop")) }
+        val t0 = queue1.allItems().single().enqueuedAtEpochMs
+        assertEquals(1, repo1.flushPending(nowEpochMs = t0).deadLetterCount)
+        assertFailsWith<PaymentQueuedException> { repo1.sendPayment(sampleRequest("idem-pending-keep")) }
+
+        assertFalse(repo1.discardDeadLetter("idem-unknown"))
+        assertFalse(repo1.discardDeadLetter("idem-pending-keep"))
+        assertTrue(repo1.discardDeadLetter("idem-dlq-drop"))
+        assertFalse(repo1.discardDeadLetter("idem-dlq-drop"))
+        assertEquals(OfflineQueueState(pendingCount = 1, deadLetterCount = 0), repo1.observeQueueState().first())
+
+        failWith503 = false
+        val replayedKeys = mutableListOf<String?>()
+        val reloadApi = buildApi { req ->
+            replayedKeys.add(req.headers["Idempotency-Key"])
+            respondJson(HttpStatusCode.OK, acceptedBody())
+        }
+        val repo2 = PaymentRepositoryImpl(
+            reloadApi,
+            RecordingAccountRepository(),
+            RecordingStatementRepository(),
+            local,
+            OfflinePaymentQueue(retryPolicy = policy),
+        )
+        assertTrue(repo2.deadLetterKeys().isEmpty())
+        assertEquals(OfflineQueueState(pendingCount = 1, deadLetterCount = 0), repo2.observeQueueState().first())
+        assertEquals(1, repo2.flushPending().sentCount)
+        assertEquals(listOf<String?>("idem-pending-keep"), replayedKeys)
     }
 }

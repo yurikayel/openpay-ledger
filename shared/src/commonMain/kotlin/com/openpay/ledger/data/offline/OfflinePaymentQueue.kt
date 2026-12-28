@@ -117,6 +117,34 @@ class OfflinePaymentQueue(
         return updated
     }
 
+    fun retryDeadLetters(): Int = retryDeadLetters(nowEpochMs = 0L)
+
+    fun retryDeadLetters(nowEpochMs: Long): Int {
+        var retried = 0
+        entries.entries.forEach { entry ->
+            val item = entry.value
+            if (item.status == QueuedPaymentStatus.DEAD_LETTER) {
+                entry.setValue(
+                    item.copy(
+                        attemptCount = 0,
+                        nextRetryEpochMs = nowEpochMs,
+                        status = QueuedPaymentStatus.PENDING,
+                        lastError = null,
+                    ),
+                )
+                retried++
+            }
+        }
+        return retried
+    }
+
+    fun discardDeadLetter(idempotencyKey: String): Boolean {
+        val current = entries[idempotencyKey] ?: return false
+        if (current.status != QueuedPaymentStatus.DEAD_LETTER) return false
+        entries.remove(idempotencyKey)
+        return true
+    }
+
     fun pendingCount(): Int = entries.values.count { it.status == QueuedPaymentStatus.PENDING }
 
     fun deadLetterItems(): List<QueuedPayment> =

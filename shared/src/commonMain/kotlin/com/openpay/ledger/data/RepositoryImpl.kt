@@ -98,6 +98,32 @@ class PaymentRepositoryImpl @Inject constructor(
     override suspend fun retryDue(limit: Int): OfflineFlushSummary =
         flushPending(nowEpochMs = Clock.System.now().toEpochMilliseconds(), limit = limit)
 
+    override suspend fun retryDeadLetters(): OfflineFlushSummary =
+        retryDeadLetters(nowEpochMs = Clock.System.now().toEpochMilliseconds())
+
+    suspend fun retryDeadLetters(nowEpochMs: Long): OfflineFlushSummary {
+        val requeued = mutex.withLock {
+            ensureLoadedLocked()
+            val count = queue.retryDeadLetters(nowEpochMs)
+            if (count > 0) persistAndPublishLocked()
+            count
+        }
+        if (requeued == 0) return OfflineFlushSummary()
+        return flushPending(nowEpochMs = nowEpochMs, limit = maxOf(20, requeued))
+    }
+
+    override suspend fun discardDeadLetter(idempotencyKey: String): Boolean = mutex.withLock {
+        ensureLoadedLocked()
+        if (!queue.discardDeadLetter(idempotencyKey)) return@withLock false
+        persistAndPublishLocked()
+        true
+    }
+
+    override suspend fun deadLetterKeys(): List<String> = mutex.withLock {
+        ensureLoadedLocked()
+        queue.deadLetterItems().map { it.request.idempotencyKey }
+    }
+
     suspend fun flushPending(nowEpochMs: Long, limit: Int = 20): OfflineFlushSummary {
         ensureLoaded()
         val batch = mutex.withLock { queue.readyBatch(nowEpochMs, limit) }
@@ -181,7 +207,11 @@ class PaymentRepositoryImpl @Inject constructor(
     }
 
     private suspend fun ensureLoaded() = mutex.withLock {
-        if (loaded) return@withLock
+        ensureLoadedLocked()
+    }
+
+    private suspend fun ensureLoadedLocked() {
+        if (loaded) return
         val snapshot = local.loadOfflineQueueSnapshot()
         if (!snapshot.isNullOrBlank()) {
             queue.importJson(snapshot)

@@ -92,6 +92,48 @@ class HomeViewModel @Inject constructor(
         }
     }
 
+    fun retryDeadLetters() {
+        scope.launch {
+            _uiState.update { it.copy(isRefreshing = true, error = null) }
+            runCatching {
+                payments.retryDeadLetters()
+                accountId?.let { id ->
+                    accounts.refreshAccount(id)
+                    statements.refreshStatement(id)
+                }
+            }.onFailure { e ->
+                _uiState.update { it.copy(error = e.message ?: "Dead-letter retry failed") }
+            }
+            _uiState.update { it.copy(isRefreshing = false) }
+        }
+    }
+
+    fun discardDeadLetter(idempotencyKey: String) {
+        scope.launch {
+            _uiState.update { it.copy(isRefreshing = true, error = null) }
+            runCatching {
+                payments.discardDeadLetter(idempotencyKey)
+            }.onFailure { e ->
+                _uiState.update { it.copy(error = e.message ?: "Dead-letter discard failed") }
+            }
+            _uiState.update { it.copy(isRefreshing = false) }
+        }
+    }
+
+    fun clearDeadLetters() {
+        scope.launch {
+            _uiState.update { it.copy(isRefreshing = true, error = null) }
+            runCatching {
+                payments.deadLetterKeys().forEach { key ->
+                    payments.discardDeadLetter(key)
+                }
+            }.onFailure { e ->
+                _uiState.update { it.copy(error = e.message ?: "Dead-letter clear failed") }
+            }
+            _uiState.update { it.copy(isRefreshing = false) }
+        }
+    }
+
     fun onCleared() {
         scope.cancel()
     }

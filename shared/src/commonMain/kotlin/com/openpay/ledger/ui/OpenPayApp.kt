@@ -11,6 +11,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
@@ -29,6 +30,8 @@ fun OpenPayApp(viewModel: HomeViewModel) {
         state = state,
         onRefresh = viewModel::refresh,
         onPay = { viewModel.payDemo() },
+        onRetryDeadLetters = viewModel::retryDeadLetters,
+        onClearDeadLetters = viewModel::clearDeadLetters,
     )
 }
 
@@ -37,6 +40,8 @@ fun HomeScreen(
     state: HomeUiState,
     onRefresh: () -> Unit,
     onPay: () -> Unit,
+    onRetryDeadLetters: () -> Unit = {},
+    onClearDeadLetters: () -> Unit = {},
 ) {
     val isBlocked = state.account?.status == AccountStatus.BLOCKED
     val busy = state.isRefreshing || state.isPaying
@@ -78,12 +83,12 @@ fun HomeScreen(
             }
         }
 
-        if (state.pendingPayments > 0 || state.deadLetterPayments > 0) {
-            Text(
-                "Offline queue: ${state.pendingPayments} pending · ${state.deadLetterPayments} dead-letter",
-                style = MaterialTheme.typography.bodySmall,
-            )
-        }
+        OfflineQueueSection(
+            state = state,
+            busy = busy,
+            onRetryDeadLetters = onRetryDeadLetters,
+            onClearDeadLetters = onClearDeadLetters,
+        )
 
         Text("Statement", style = MaterialTheme.typography.titleMedium)
         if (state.transactions.isEmpty() && !state.isLoading) {
@@ -98,6 +103,30 @@ fun HomeScreen(
                     Text(tx.type.name)
                     Text(formatMoney(tx.amountCents))
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun OfflineQueueSection(
+    state: HomeUiState,
+    busy: Boolean,
+    onRetryDeadLetters: () -> Unit,
+    onClearDeadLetters: () -> Unit,
+) {
+    if (state.pendingPayments <= 0 && state.deadLetterPayments <= 0) return
+    Text(
+        "Offline queue: ${state.pendingPayments} pending · ${state.deadLetterPayments} dead-letter",
+        style = MaterialTheme.typography.bodySmall,
+    )
+    if (state.deadLetterPayments > 0) {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(onClick = onRetryDeadLetters, enabled = !busy) {
+                Text("Retry DLQ")
+            }
+            OutlinedButton(onClick = onClearDeadLetters, enabled = !busy) {
+                Text("Clear DLQ")
             }
         }
     }

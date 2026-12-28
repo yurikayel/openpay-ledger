@@ -39,4 +39,7 @@ interface PaymentRepository {
     fun observeQueueState(): Flow<OfflineQueueState> = flowOf(OfflineQueueState())
     suspend fun flushPending(limit: Int = 20): OfflineFlushSummary = OfflineFlushSummary()
     suspend fun retryDue(limit: Int = 20): OfflineFlushSummary = flushPending(limit)
+    suspend fun retryDeadLetters(): OfflineFlushSummary = OfflineFlushSummary()
+    suspend fun discardDeadLetter(idempotencyKey: String): Boolean = false
+    suspend fun deadLetterKeys(): List<String> = emptyList()
 }
