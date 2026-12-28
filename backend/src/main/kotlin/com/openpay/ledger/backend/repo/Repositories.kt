@@ -5,6 +5,8 @@ import com.openpay.ledger.backend.db.AuditEventsTable
 import com.openpay.ledger.backend.db.TransactionsTable
 import com.openpay.ledger.backend.model.AccountDto
 import com.openpay.ledger.backend.model.AuditEventDto
+import com.openpay.ledger.backend.model.JournalEntryType
+import com.openpay.ledger.backend.model.LedgerDirection
 import com.openpay.ledger.backend.model.PaymentCompletedPayload
 import com.openpay.ledger.backend.model.PaymentRequestDto
 import com.openpay.ledger.backend.model.PaymentResultDto
@@ -12,6 +14,7 @@ import com.openpay.ledger.backend.model.TransactionDto
 import kotlinx.serialization.json.Json
 import org.jetbrains.exposed.sql.SortOrder
 import org.jetbrains.exposed.sql.SqlExpressionBuilder.minus
+import org.jetbrains.exposed.sql.SqlExpressionBuilder.plus
 import org.jetbrains.exposed.sql.and
 import org.jetbrains.exposed.sql.insert
 import org.jetbrains.exposed.sql.selectAll
@@ -91,10 +94,13 @@ class StatementRepository {
 
 class PaymentRepository(
     private val outbox: OutboxRepository = OutboxRepository(),
+    private val ledger: LedgerRepository = LedgerRepository(),
 ) {
     private companion object {
         const val INSUFFICIENT_FUNDS = "Insufficient funds"
         const val UNIQUE_VIOLATION_SQL_STATE = "23505"
+        const val TYPE_DEBIT = "DEBIT"
+        const val TYPE_CREDIT = "CREDIT"
     }
 
     fun pay(request: PaymentRequestDto, headerKey: String?): PaymentResultDto {
@@ -103,15 +109,47 @@ class PaymentRepository(
         require(key.isNotBlank()) { "idempotencyKey must not be blank" }
         val accountId = UUID.fromString(request.accountId)
 
-        return try {
+        return runIdempotent(key, accountId, request.amountCents, TYPE_DEBIT) {
             executePayment(accountId, request, key)
-        } catch (ex: Throwable) {
-            if (isUniqueConstraintViolation(ex) || ex.message == INSUFFICIENT_FUNDS) {
-                transaction { findExistingPayment(key, accountId, request.amountCents) }
-                    ?.let { return it }
-            }
-            throw ex
         }
+    }
+
+    /**
+     * Credits an account and records a balanced double-entry journal entry against
+     * `SystemAccounts.TREASURY_ID` (`DEBIT treasury`, `CREDIT account`).
+     * The treasury row balance is not decremented below zero; its net issued position
+     * is tracked authoritatively in `ledger_lines`.
+     */
+    fun credit(
+        accountId: UUID,
+        amountCents: Long,
+        idempotencyKey: String,
+        reason: String = "Account credit",
+        entryType: JournalEntryType = JournalEntryType.CREDIT,
+    ): PaymentResultDto {
+        require(amountCents > 0) { "amountCents must be positive" }
+        require(idempotencyKey.isNotBlank()) { "idempotencyKey must not be blank" }
+        require(entryType != JournalEntryType.PAYMENT) { "credit requires CREDIT or ADJUSTMENT entryType" }
+
+        return runIdempotent(idempotencyKey, accountId, amountCents, TYPE_CREDIT) {
+            executeCredit(accountId, amountCents, idempotencyKey, reason, entryType)
+        }
+    }
+
+    private fun runIdempotent(
+        key: String,
+        accountId: UUID,
+        amountCents: Long,
+        expectedType: String,
+        action: () -> PaymentResultDto,
+    ): PaymentResultDto = try {
+        action()
+    } catch (ex: Throwable) {
+        if (isUniqueConstraintViolation(ex) || ex.message == INSUFFICIENT_FUNDS) {
+            transaction { findExistingTransaction(key, accountId, amountCents, expectedType) }
+                ?.let { return it }
+        }
+        throw ex
     }
 
     private fun executePayment(
@@ -119,24 +157,97 @@ class PaymentRepository(
         request: PaymentRequestDto,
         key: String,
     ): PaymentResultDto = transaction {
-        findExistingPayment(key, accountId, request.amountCents)?.let { return@transaction it }
+        findExistingTransaction(key, accountId, request.amountCents, TYPE_DEBIT)?.let { return@transaction it }
 
         val now = OffsetDateTime.now()
-        val newBalance = debitAccount(accountId, request.amountCents, now)
-        val txId = insertDebitTransaction(accountId, request, key, now)
+        val (newBalance, currency) = debitAccount(accountId, request.amountCents, now)
+        val txId = insertTransaction(accountId, TYPE_DEBIT, request.amountCents, request.counterparty, key, now)
+        recordClearingCredit(accountId, txId, request, key, currency, now)
         enqueuePaymentOutbox(txId, request, key, newBalance, now)
 
         PaymentResultDto(transactionId = txId.toString(), newBalanceCents = newBalance)
     }
 
-    private fun findExistingPayment(key: String, accountId: UUID, amountCents: Long): PaymentResultDto? {
+    private fun executeCredit(
+        accountId: UUID,
+        amountCents: Long,
+        key: String,
+        reason: String,
+        entryType: JournalEntryType,
+    ): PaymentResultDto = transaction {
+        findExistingTransaction(key, accountId, amountCents, TYPE_CREDIT)?.let { return@transaction it }
+
+        val now = OffsetDateTime.now()
+        val (newBalance, currency) = creditAccount(accountId, amountCents, now)
+        val txId = insertTransaction(accountId, TYPE_CREDIT, amountCents, reason, key, now)
+        ledger.ensureSystemAccountInTransaction(
+            accountId = SystemAccounts.TREASURY_ID,
+            ownerName = SystemAccounts.TREASURY_NAME,
+            email = SystemAccounts.TREASURY_EMAIL,
+            currency = currency,
+            now = now,
+        )
+        ledger.recordEntryInTransaction(
+            JournalEntryDraft(
+                transactionId = txId,
+                idempotencyKey = key,
+                entryType = entryType,
+                description = reason,
+                lines = listOf(
+                    LedgerLineSpec(SystemAccounts.TREASURY_ID, LedgerDirection.DEBIT, amountCents),
+                    LedgerLineSpec(accountId, LedgerDirection.CREDIT, amountCents),
+                ),
+            ),
+            now = now,
+        )
+        PaymentResultDto(transactionId = txId.toString(), newBalanceCents = newBalance)
+    }
+
+    private fun recordClearingCredit(
+        accountId: UUID,
+        txId: UUID,
+        request: PaymentRequestDto,
+        key: String,
+        currency: String,
+        now: OffsetDateTime,
+    ) {
+        ledger.ensureSystemAccountInTransaction(
+            accountId = SystemAccounts.MERCHANT_CLEARING_ID,
+            ownerName = SystemAccounts.MERCHANT_CLEARING_NAME,
+            email = SystemAccounts.MERCHANT_CLEARING_EMAIL,
+            currency = currency,
+            now = now,
+        )
+        incrementAccountBalance(SystemAccounts.MERCHANT_CLEARING_ID, request.amountCents, now)
+        ledger.recordEntryInTransaction(
+            JournalEntryDraft(
+                transactionId = txId,
+                idempotencyKey = key,
+                entryType = JournalEntryType.PAYMENT,
+                description = "Payment to ${request.counterparty}",
+                lines = listOf(
+                    LedgerLineSpec(accountId, LedgerDirection.DEBIT, request.amountCents),
+                    LedgerLineSpec(SystemAccounts.MERCHANT_CLEARING_ID, LedgerDirection.CREDIT, request.amountCents),
+                ),
+            ),
+            now = now,
+        )
+    }
+
+    private fun findExistingTransaction(
+        key: String,
+        accountId: UUID,
+        amountCents: Long,
+        expectedType: String,
+    ): PaymentResultDto? {
         val existing = TransactionsTable
             .selectAll()
             .where { TransactionsTable.idempotencyKey eq key }
             .firstOrNull() ?: return null
-        val existingAccountId = existing[TransactionsTable.accountId]
-        val existingAmount = existing[TransactionsTable.amount]
-        if (existingAccountId != accountId || existingAmount != amountCents) {
+        val matches = existing[TransactionsTable.accountId] == accountId &&
+            existing[TransactionsTable.amount] == amountCents &&
+            existing[TransactionsTable.type] == expectedType
+        if (!matches) {
             throw IdempotencyConflictException(
                 "Idempotency key '$key' already used with different payment parameters",
             )
@@ -150,7 +261,7 @@ class PaymentRepository(
         )
     }
 
-    private fun debitAccount(accountId: UUID, amountCents: Long, now: OffsetDateTime): Long {
+    private fun debitAccount(accountId: UUID, amountCents: Long, now: OffsetDateTime): Pair<Long, String> {
         val updated = AccountsTable.update({
             (AccountsTable.id eq accountId) and
                 (AccountsTable.status eq "ACTIVE") and
@@ -167,10 +278,24 @@ class PaymentRepository(
             }
             throw IllegalArgumentException(INSUFFICIENT_FUNDS)
         }
-        return AccountsTable.selectAll()
-            .where { AccountsTable.id eq accountId }
-            .first()[AccountsTable.balance]
+        val row = AccountsTable.selectAll().where { AccountsTable.id eq accountId }.first()
+        return row[AccountsTable.balance] to row[AccountsTable.currency]
     }
+
+    private fun creditAccount(accountId: UUID, amountCents: Long, now: OffsetDateTime): Pair<Long, String> {
+        val updated = incrementAccountBalance(accountId, amountCents, now)
+        if (updated == 0) {
+            throw IllegalArgumentException("Account not found")
+        }
+        val row = AccountsTable.selectAll().where { AccountsTable.id eq accountId }.first()
+        return row[AccountsTable.balance] to row[AccountsTable.currency]
+    }
+
+    private fun incrementAccountBalance(accountId: UUID, amountCents: Long, now: OffsetDateTime): Int =
+        AccountsTable.update({ AccountsTable.id eq accountId }) {
+            it[balance] = AccountsTable.balance + amountCents
+            it[updatedAt] = now
+        }
 
     private fun isUniqueConstraintViolation(error: Throwable): Boolean {
         var current: Throwable? = error
@@ -183,9 +308,11 @@ class PaymentRepository(
         return false
     }
 
-    private fun insertDebitTransaction(
+    private fun insertTransaction(
         accountId: UUID,
-        request: PaymentRequestDto,
+        txType: String,
+        amountCents: Long,
+        counterparty: String,
         key: String,
         now: OffsetDateTime,
     ): UUID {
@@ -193,9 +320,9 @@ class PaymentRepository(
         TransactionsTable.insert {
             it[id] = txId
             it[TransactionsTable.accountId] = accountId
-            it[type] = "DEBIT"
-            it[amount] = request.amountCents
-            it[counterparty] = request.counterparty
+            it[type] = txType
+            it[amount] = amountCents
+            it[TransactionsTable.counterparty] = counterparty
             it[idempotencyKey] = key
             it[status] = "COMPLETED"
             it[createdAt] = now

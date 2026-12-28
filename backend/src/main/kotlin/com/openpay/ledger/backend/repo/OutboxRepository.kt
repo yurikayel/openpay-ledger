@@ -8,8 +8,11 @@ import org.jetbrains.exposed.sql.SortOrder
 import org.jetbrains.exposed.sql.and
 import org.jetbrains.exposed.sql.insert
 import org.jetbrains.exposed.sql.selectAll
+import org.jetbrains.exposed.sql.transactions.TransactionManager
 import org.jetbrains.exposed.sql.transactions.transaction
 import org.jetbrains.exposed.sql.update
+import java.sql.Connection
+import java.sql.ResultSet
 import java.time.OffsetDateTime
 import java.time.format.DateTimeFormatter
 import java.util.UUID
@@ -25,10 +28,20 @@ data class OutboxDraft(
 class OutboxRepository {
     companion object {
         const val DEFAULT_MAX_ATTEMPTS = 5
+        const val DEFAULT_LEASE_SECONDS = 30L
         private val RETRYABLE_STATUSES = listOf(
             OutboxEventStatus.PENDING.name,
             OutboxEventStatus.FAILED.name,
         )
+        private const val FETCH_PENDING_SKIP_LOCKED_SQL = """
+            SELECT id, aggregate_type, aggregate_id, event_type, payload, status,
+                   attempts, max_attempts, next_attempt_at, last_error, created_at
+            FROM outbox_events
+            WHERE status IN ('PENDING', 'FAILED') AND next_attempt_at <= ?
+            ORDER BY next_attempt_at ASC, created_at ASC
+            LIMIT ?
+            FOR UPDATE SKIP LOCKED
+        """
     }
 
     /** Inserts an outbox row within the caller's active Exposed transaction. */
@@ -57,28 +70,37 @@ class OutboxRepository {
 
     /**
      * Fetches due `PENDING` / `FAILED` rows ordered by `nextAttemptAt` and `createdAt`.
-     *
-     * Note: This query performs an unlocked read suitable for single-worker polling.
-     * For multi-replica workers, claim rows inside a transaction using PostgreSQL
-     * `FOR UPDATE SKIP LOCKED` (with a fallback for H2) or transition them atomically
-     * to an in-flight lease status before dispatching externally.
+     * Uses `FOR UPDATE SKIP LOCKED` on PostgreSQL and falls back to a standard Exposed
+     * query on H2 so local tests work without Docker.
      */
     fun fetchPending(now: OffsetDateTime = OffsetDateTime.now(), limit: Int = 50): List<OutboxEventDto> =
         transaction {
             require(limit > 0) { "limit must be positive" }
-            OutboxEventsTable
-                .selectAll()
-                .where {
-                    (OutboxEventsTable.status inList RETRYABLE_STATUSES) and
-                        (OutboxEventsTable.nextAttemptAt lessEq now)
-                }
-                .orderBy(
-                    OutboxEventsTable.nextAttemptAt to SortOrder.ASC,
-                    OutboxEventsTable.createdAt to SortOrder.ASC,
-                )
-                .limit(limit)
-                .map(::rowToDto)
+            selectDueRows(now, limit)
         }
+
+    /**
+     * Claims due rows atomically by locking them (`FOR UPDATE SKIP LOCKED` on PostgreSQL)
+     * and advancing `nextAttemptAt` by `leaseSeconds` so concurrent workers do not
+     * double-dispatch the same event while external HTTP delivery is in flight.
+     */
+    fun claimPending(
+        now: OffsetDateTime = OffsetDateTime.now(),
+        limit: Int = 50,
+        leaseSeconds: Long = DEFAULT_LEASE_SECONDS,
+    ): List<OutboxEventDto> = transaction {
+        require(limit > 0) { "limit must be positive" }
+        require(leaseSeconds > 0) { "leaseSeconds must be positive" }
+        val claimed = selectDueRows(now, limit)
+        if (claimed.isEmpty()) return@transaction emptyList()
+        val ids = claimed.map { UUID.fromString(it.id) }
+        val leaseUntil = now.plusSeconds(leaseSeconds)
+        OutboxEventsTable.update({ OutboxEventsTable.id inList ids }) {
+            it[nextAttemptAt] = leaseUntil
+            it[updatedAt] = now
+        }
+        claimed
+    }
 
     fun findById(id: UUID): OutboxEventDto? = transaction {
         OutboxEventsTable
@@ -127,6 +149,44 @@ class OutboxRepository {
         } > 0
     }
 
+    private fun selectDueRows(now: OffsetDateTime, limit: Int): List<OutboxEventDto> {
+        val jdbcConn = TransactionManager.current().connection.connection as? Connection
+        if (jdbcConn != null && isPostgreSql(jdbcConn)) {
+            return selectDueRowsSkipLocked(jdbcConn, now, limit)
+        }
+        return OutboxEventsTable
+            .selectAll()
+            .where {
+                (OutboxEventsTable.status inList RETRYABLE_STATUSES) and
+                    (OutboxEventsTable.nextAttemptAt lessEq now)
+            }
+            .orderBy(
+                OutboxEventsTable.nextAttemptAt to SortOrder.ASC,
+                OutboxEventsTable.createdAt to SortOrder.ASC,
+            )
+            .limit(limit)
+            .map(::rowToDto)
+    }
+
+    private fun selectDueRowsSkipLocked(
+        connection: Connection,
+        now: OffsetDateTime,
+        limit: Int,
+    ): List<OutboxEventDto> = connection.prepareStatement(FETCH_PENDING_SKIP_LOCKED_SQL).use { stmt ->
+        stmt.setObject(1, now)
+        stmt.setInt(2, limit)
+        stmt.executeQuery().use { rs ->
+            buildList {
+                while (rs.next()) {
+                    add(resultSetToDto(rs))
+                }
+            }
+        }
+    }
+
+    private fun isPostgreSql(connection: Connection): Boolean =
+        connection.metaData.databaseProductName.contains("PostgreSQL", ignoreCase = true)
+
     private fun currentAttempts(id: UUID): Int? = OutboxEventsTable
         .selectAll()
         .where { OutboxEventsTable.id eq id }
@@ -145,5 +205,21 @@ class OutboxRepository {
         nextAttemptAtIso = row[OutboxEventsTable.nextAttemptAt].format(DateTimeFormatter.ISO_OFFSET_DATE_TIME),
         lastError = row[OutboxEventsTable.lastError],
         createdAtIso = row[OutboxEventsTable.createdAt].format(DateTimeFormatter.ISO_OFFSET_DATE_TIME),
+    )
+
+    private fun resultSetToDto(rs: ResultSet): OutboxEventDto = OutboxEventDto(
+        id = rs.getObject("id", UUID::class.java).toString(),
+        aggregateType = rs.getString("aggregate_type"),
+        aggregateId = rs.getObject("aggregate_id", UUID::class.java).toString(),
+        eventType = rs.getString("event_type"),
+        payload = rs.getString("payload"),
+        status = OutboxEventStatus.valueOf(rs.getString("status")),
+        attempts = rs.getInt("attempts"),
+        maxAttempts = rs.getInt("max_attempts"),
+        nextAttemptAtIso = rs.getObject("next_attempt_at", OffsetDateTime::class.java)
+            .format(DateTimeFormatter.ISO_OFFSET_DATE_TIME),
+        lastError = rs.getString("last_error"),
+        createdAtIso = rs.getObject("created_at", OffsetDateTime::class.java)
+            .format(DateTimeFormatter.ISO_OFFSET_DATE_TIME),
     )
 }

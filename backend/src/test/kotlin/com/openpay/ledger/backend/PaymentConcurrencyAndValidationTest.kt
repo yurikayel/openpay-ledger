@@ -2,12 +2,16 @@ package com.openpay.ledger.backend
 
 import com.openpay.ledger.backend.db.AccountsTable
 import com.openpay.ledger.backend.db.AuditEventsTable
+import com.openpay.ledger.backend.db.JournalEntriesTable
+import com.openpay.ledger.backend.db.LedgerLinesTable
 import com.openpay.ledger.backend.db.OutboxEventsTable
 import com.openpay.ledger.backend.db.TransactionsTable
 import com.openpay.ledger.backend.model.PaymentRequestDto
 import com.openpay.ledger.backend.repo.IdempotencyConflictException
+import com.openpay.ledger.backend.repo.LedgerRepository
 import com.openpay.ledger.backend.repo.OutboxRepository
 import com.openpay.ledger.backend.repo.PaymentRepository
+import com.openpay.ledger.backend.repo.SystemAccounts
 import org.jetbrains.exposed.sql.insert
 import org.jetbrains.exposed.sql.selectAll
 import org.jetbrains.exposed.sql.transactions.transaction
@@ -24,7 +28,8 @@ import kotlin.test.assertTrue
 
 class PaymentConcurrencyAndValidationTest {
     private val outbox = OutboxRepository()
-    private val payments = PaymentRepository(outbox)
+    private val ledger = LedgerRepository()
+    private val payments = PaymentRepository(outbox, ledger)
     private lateinit var accountId: UUID
 
     @BeforeTest
@@ -35,6 +40,8 @@ class PaymentConcurrencyAndValidationTest {
             TransactionsTable,
             AuditEventsTable,
             OutboxEventsTable,
+            JournalEntriesTable,
+            LedgerLinesTable,
         )
         transaction {
             accountId = insertAccount(balanceCents = 10_000L)
@@ -83,6 +90,10 @@ class PaymentConcurrencyAndValidationTest {
         assertEquals(1_000L, currentBalance(accountId))
         assertEquals(6L, transaction { TransactionsTable.selectAll().count() })
         assertEquals(6L, transaction { OutboxEventsTable.selectAll().count() })
+        assertEquals(6L, transaction { JournalEntriesTable.selectAll().count() })
+        assertEquals(12L, transaction { LedgerLinesTable.selectAll().count() })
+        assertEquals(9_000L to 9_000L, ledger.ledgerTotals())
+        assertEquals(9_000L, currentBalance(SystemAccounts.MERCHANT_CLEARING_ID))
     }
 
     @Test
@@ -102,6 +113,8 @@ class PaymentConcurrencyAndValidationTest {
         assertEquals(8_000L, currentBalance(accountId))
         assertEquals(1L, transaction { TransactionsTable.selectAll().count() })
         assertEquals(1L, transaction { OutboxEventsTable.selectAll().count() })
+        assertEquals(1L, transaction { JournalEntriesTable.selectAll().count() })
+        assertEquals(2_000L to 2_000L, ledger.ledgerTotals())
     }
 
     @Test

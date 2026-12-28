@@ -53,3 +53,23 @@ object OutboxEventsTable : Table("outbox_events") {
     val updatedAt = timestampWithTimeZone("updated_at")
     override val primaryKey = PrimaryKey(id)
 }
+
+object JournalEntriesTable : Table("journal_entries") {
+    val id = uuid("id")
+    val transactionId = uuid("transaction_id").references(TransactionsTable.id).nullable()
+    val idempotencyKey = text("idempotency_key").nullable().uniqueIndex("journal_entries_idempotency_key_key")
+    val entryType = text("entry_type")
+    val description = text("description")
+    val createdAt = timestampWithTimeZone("created_at")
+    override val primaryKey = PrimaryKey(id)
+}
+
+object LedgerLinesTable : Table("ledger_lines") {
+    val id = uuid("id")
+    val journalEntryId = uuid("journal_entry_id").references(JournalEntriesTable.id)
+    val accountId = uuid("account_id").references(AccountsTable.id)
+    val direction = text("direction")
+    val amountCents = long("amount_cents")
+    val createdAt = timestampWithTimeZone("created_at")
+    override val primaryKey = PrimaryKey(id)
+}

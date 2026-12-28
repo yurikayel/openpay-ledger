@@ -82,3 +82,50 @@ data class PaymentCompletedPayload(
     val newBalanceCents: Long,
     val occurredAtIso: String,
 )
+
+@Serializable
+enum class LedgerDirection {
+    DEBIT,
+    CREDIT,
+}
+
+@Serializable
+enum class JournalEntryType {
+    PAYMENT,
+    CREDIT,
+    ADJUSTMENT,
+}
+
+@Serializable
+data class LedgerLineDto(
+    val id: String,
+    val accountId: String,
+    val direction: LedgerDirection,
+    val amountCents: Long,
+    val createdAtIso: String,
+)
+
+@Serializable
+data class JournalEntryDto(
+    val id: String,
+    val transactionId: String? = null,
+    val idempotencyKey: String? = null,
+    val entryType: JournalEntryType,
+    val description: String,
+    val createdAtIso: String,
+    val lines: List<LedgerLineDto>,
+)
+
+@Serializable
+data class AccountJournalDto(
+    val accountId: String,
+    val debitTotalCents: Long,
+    val creditTotalCents: Long,
+    val entries: List<JournalEntryDto>,
+)
+
+@Serializable
+data class HealthResponseDto(
+    val status: String,
+    val database: String,
+)

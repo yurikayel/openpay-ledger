@@ -23,10 +23,8 @@ fun interface WebhookTransport {
 }
 
 /**
- * Polls due outbox rows, signs payloads with HMAC-SHA256, and updates status/DLQ state.
- *
- * Wiring status: currently a standalone component exercised via unit tests and not yet
- * scheduled as a background worker in `Application.kt`.
+ * Claims due outbox rows, signs payloads with HMAC-SHA256, and updates status/DLQ state.
+ * Scheduled optionally by `OutboxWorker` when `OUTBOX_WORKER_ENABLED=true`.
  */
 class WebhookDispatcher(
     private val outbox: OutboxRepository,
@@ -34,10 +32,11 @@ class WebhookDispatcher(
     private val signingSecret: String,
     private val retryPolicy: RetryPolicy = RetryPolicy(),
     private val clock: () -> OffsetDateTime = { OffsetDateTime.now() },
+    private val leaseSeconds: Long = OutboxRepository.DEFAULT_LEASE_SECONDS,
 ) {
     fun dispatchBatch(limit: Int = 50): DispatchSummary {
         val now = clock()
-        val pending = outbox.fetchPending(now = now, limit = limit)
+        val pending = outbox.claimPending(now = now, limit = limit, leaseSeconds = leaseSeconds)
         var sent = 0
         var retried = 0
         var deadLettered = 0

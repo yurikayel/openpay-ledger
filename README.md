@@ -3,9 +3,7 @@
 [![CI](https://github.com/yurikayel/openpay-ledger/actions/workflows/ci.yml/badge.svg)](https://github.com/yurikayel/openpay-ledger/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 
-> **Note:** Transactional account balance with atomic conditional debit, idempotency validation, and transactional outbox (double-entry journal planned for v3).
-
-Digital wallet and ledger monorepo with **KMP Compose** clients, **kotlin-inject**, **Room**, **Ktor**, **PostgreSQL**, and an **Angular** admin backoffice.
+Transactional digital wallet and **double-entry ledger** monorepo showcasing **JVM/Kotlin backend engineering** (ACID conditional debits, append-only double-entry bookkeeping, `FOR UPDATE SKIP LOCKED` outbox worker, HMAC-SHA256 webhooks, OpenAPI 3.0, and real **PostgreSQL 16** CI) paired with **KMP Compose** clients, **kotlin-inject**, **Room**, and an **Angular** admin backoffice.
 
 Fictional domain demonstrating modular client-server architecture, transactional outbox, and idempotent payment processing.
 
@@ -29,7 +27,9 @@ flowchart LR
     KtorC[Ktor Client]
   end
   API[Ktor Server]
-  PG[(PostgreSQL)]
+  Worker[OutboxWorker]
+  PG[(PostgreSQL 16)]
+  WH[Webhook Receiver]
   Android --> kmp
   Desktop --> kmp
   Web --> kmp
@@ -38,45 +38,59 @@ flowchart LR
   kmp --> KtorC
   KtorC --> API
   API --> PG
+  Worker --> PG
+  Worker -->|HMAC-SHA256| WH
 ```
 
 ## Modules
 
 | Path | Role |
 |------|------|
+| `backend/` | Ktor JVM API + Exposed + double-entry ledger + PostgreSQL 16 + outbox worker |
 | `shared/` | KMP: domain, data, Compose UI, DI graph |
 | `androidApp/` | Android launcher |
 | `desktopApp/` | JVM desktop launcher |
 | `webApp/` | Wasm browser launcher |
-| `backend/` | Ktor JVM API + Exposed + PostgreSQL |
 | `admin/` | Angular backoffice (accounts, audit) |
+
+## Backend JVM/Kotlin Highlights
+
+- **ACID Double-Entry Bookkeeping:** Every payment (`pay`) and credit/adjustment (`credit`) writes an immutable, append-only `journal_entries` row and balanced `ledger_lines` (`DEBIT`/`CREDIT`, `amount_cents > 0`) in the **same** database transaction, enforcing `SUM(debit) == SUM(credit)` in application code (`UnbalancedJournalException`) and blocking `UPDATE`/`DELETE` via PostgreSQL triggers in `init.sql`.
+- **Atomic Conditional Debit & Idempotency:** Conditional `UPDATE accounts SET balance = balance - ? WHERE id = ? AND status = 'ACTIVE' AND balance >= ?` prevents overdrafts and lost updates under concurrent contention. `Idempotency-Key` enforces payload consistency (`409 Conflict` on mismatch) and resolves `SQLState 23505` races cleanly.
+- **Transactional Outbox with `FOR UPDATE SKIP LOCKED`:** `OutboxRepository.fetchPending` and `claimPending` use PostgreSQL `FOR UPDATE SKIP LOCKED` with lease expiration (`OUTBOX_LEASE_SECONDS`) for safe multi-replica claiming, while falling back cleanly to Exposed DSL on H2 for zero-Docker local tests.
+- **Wired `WebhookDispatcher` & HMAC-SHA256:** `OutboxWorker` runs optionally in `Application.kt` when `OUTBOX_WORKER_ENABLED=true` (default `false`), delivering signed webhooks via `KtorWebhookTransport` (`X-OpenPay-Signature: sha256=<hex>`, constant-time verification via `MessageDigest.isEqual`), deterministic exponential backoff, DLQ transitions, and graceful shutdown on `ApplicationStopped`.
+- **Real Readiness Probe & OpenAPI Spec:** `GET /health` executes `SELECT 1` and returns `503` when the database is unavailable. REST contracts and error responses (`400`/`409`/`503`) are formally specified in [docs/openapi.yaml](./docs/openapi.yaml).
+- **Real PostgreSQL 16 in CI:** The `backend-postgres` GitHub Actions job executes the full backend test suite (including concurrent debit and double-entry invariant assertions) against a live `postgres:16` service container, while local runs default to in-memory H2.
 
 ## Stack
 
+- **Server:** Kotlin 2.1, JDK 21, Ktor 3 (Server + CIO Client), kotlinx.serialization, Exposed, HikariCP, PostgreSQL 16
 - **Clients:** Compose Multiplatform, kotlin-inject, Room (Android + Desktop), Ktor Client
-- **Server:** Ktor, kotlinx.serialization, Exposed, PostgreSQL 16
 - **Admin:** Angular (standalone components), calls REST API
-- **Ops:** Docker Compose for Postgres, GitHub Actions CI
-- **Database tests:** Backend concurrency and idempotency tests run against real **PostgreSQL 16** in CI (`OPENPAY_TEST_JDBC_URL`), defaulting to in-memory H2 locally.
+- **Ops:** Multi-stage `backend/Dockerfile`, Docker Compose (Postgres 16 + Backend), GitHub Actions CI (`build` + `backend-postgres`)
 
 ## Prerequisites
 
 - **JDK 21** (Gradle + backend)
+- **Docker** (for PostgreSQL 16 / full Compose stack; not required for `./gradlew :backend:test` on H2)
 - **Android SDK** (for `androidApp`; set `sdk.dir` in `local.properties`)
 - **Node.js 20+** (for `admin`)
-- **Docker** (for PostgreSQL)
 
 ## Quick start
 
-### 1. Database
+### Option A: Full stack (PostgreSQL 16 + Backend) in one command
 
 ```bash
-docker compose up -d
+docker compose up -d --build
 ```
 
-### 2. API
+Health: http://localhost:8080/health
+
+### Option B: Database only + local Gradle run
 
 ```bash
+docker compose up -d postgres
+
 # Windows
 .\gradlew.bat :backend:run
 
@@ -84,74 +98,66 @@ docker compose up -d
 ./gradlew :backend:run
 ```
 
-Health: http://localhost:8080/health
+### Enable the optional Outbox Webhook Worker
 
-### 3. Android
-
-```bash
-.\gradlew.bat :androidApp:installDebug
-```
-
-- **Emulator:** API base URL `http://10.0.2.2:8080` (`shared/.../ApiConfig.android.kt`)
-- **Physical device:** use `adb reverse tcp:8080 tcp:8080` or change the Android API config
-
-### 4. Desktop
+Set the following environment variables (in shell or Docker Compose):
 
 ```bash
-.\gradlew.bat :desktopApp:run
+OUTBOX_WORKER_ENABLED=true
+WEBHOOK_TARGET_URL=http://localhost:9000/webhooks/openpay
+WEBHOOK_SIGNING_SECRET=your-shared-secret
 ```
 
-API base URL: `http://localhost:8080`
+Optional tuning: `OUTBOX_POLL_INTERVAL_MS` (default `5000`), `OUTBOX_BATCH_SIZE` (default `50`), `OUTBOX_LEASE_SECONDS` (default `30`).
 
-### 5. Web (Wasm)
+### Run tests locally (zero Docker required)
 
 ```bash
-.\gradlew.bat :webApp:wasmJsBrowserDevelopmentRun
+# Windows
+.\gradlew.bat :backend:test :shared:desktopTest --no-daemon
+
+# macOS / Linux
+./gradlew :backend:test :shared:desktopTest --no-daemon
 ```
 
-API base URL: `http://localhost:8080` — CORS allows common local dev ports.
+To run backend tests against PostgreSQL 16 locally, set `OPENPAY_TEST_JDBC_URL`, `OPENPAY_TEST_JDBC_USER`, and `OPENPAY_TEST_JDBC_PASSWORD`.
 
-### 6. Admin
+### Clients
 
-```bash
-cd admin && npm install && npm start
-```
+- **Android:** `.\gradlew.bat :androidApp:installDebug` (emulator base URL `http://10.0.2.2:8080`)
+- **Desktop:** `.\gradlew.bat :desktopApp:run` (`http://localhost:8080`)
+- **Web (Wasm):** `.\gradlew.bat :webApp:wasmJsBrowserDevelopmentRun` (`http://localhost:8080`)
+- **Admin:** `cd admin && npm install && npm start` (`http://localhost:4200`)
 
-http://localhost:4200 — API URL in `admin/src/environments/`
+## API Endpoints
 
-## API (MVP)
+Full OpenAPI 3.0 specification: [docs/openapi.yaml](./docs/openapi.yaml)
 
 | Method | Path | Description |
 |--------|------|-------------|
-| GET | `/health` | Liveness |
-| GET | `/api/v1/accounts` | List accounts |
-| GET | `/api/v1/accounts/{id}` | Account + balance |
+| GET | `/health` | Readiness/liveness probe (`SELECT 1`; returns `503` if DB is down) |
+| GET | `/api/v1/accounts` | List accounts (including treasury & merchant clearing) |
+| GET | `/api/v1/accounts/{id}` | Account + cached balance |
 | GET | `/api/v1/accounts/{id}/statement` | Transaction list (newest first) |
+| GET | `/api/v1/accounts/{id}/journal` | Double-entry journal entries + debit/credit totals |
 | POST | `/api/v1/payments` | Idempotent debit (`Idempotency-Key` header) |
 | PATCH | `/api/v1/accounts/{id}/status` | Block / unblock account |
 | GET | `/api/v1/audit` | Audit trail |
 
-Payment errors return JSON `{ "error": "..." }`: **400** for invalid amount (`<= 0`), blank idempotency key, blocked accounts, insufficient funds, or missing accounts; **409 Conflict** when an `Idempotency-Key` is reused with a different `accountId` or `amountCents`.
-
-## Capabilities & Scope
-
-- Clean Architecture + offline-first statement cache (Room)
-- Modular KMP boundaries in `shared`
-- Atomic conditional debit, idempotency validation, audit trail
-- Compile-time DI (kotlin-inject) on all KMP targets
-- Full-stack delivery: mobile + API + admin + infra
+Payment errors return JSON `{ "error": "..." }`: **400** for invalid amount (`<= 0`), blank idempotency key, blocked accounts, insufficient funds, or missing accounts; **409 Conflict** when an `Idempotency-Key` is reused with different parameters; **503** when the database is unavailable.
 
 ## Architectural Decisions & Trade-offs
 
-- **Transactional Outbox vs. dual-write:** `PaymentRepository.pay` performs an atomic conditional debit (`UPDATE accounts SET balance = balance - ? WHERE id = ? AND status = 'ACTIVE' AND balance >= ?`), inserts the debit transaction, and writes the `outbox_events` row (`payment.completed`) inside the **same** database transaction. A dual-write to an external webhook/broker inside the HTTP handler risks phantom events on DB rollback or lost events on network timeouts; the outbox trades slightly higher write latency (one extra row insert) for atomic consistency and replayability.
-- **`Idempotency-Key` semantics:** Payments resolve the key from the non-blank `Idempotency-Key` header (falling back to the request body's `idempotencyKey`). Replays must match `(accountId, amountCents)` or the API returns `409 Conflict`. On concurrent unique-key races (`SQLState 23505`), the losing transaction rolls back cleanly and re-reads the winning payment. Trade-off: clients must generate a unique key per logical payment intent.
-- **HMAC-SHA256 webhooks & Dead-Letter Queue (DLQ):** `HmacSigner` signs webhook payloads as `sha256=<hex>` and verifies using constant-time `MessageDigest.isEqual` to resist timing attacks. `WebhookDispatcher` applies deterministic jitter-free exponential backoff via `RetryPolicy` (`min(maxDelayMs, baseDelayMs * 2^(attempt - 1))`) and transitions exhausted rows to `DEAD_LETTER`. *Status:* `WebhookDispatcher` is currently a standalone component covered by unit tests and is not yet scheduled as a background worker in `Application.kt`; `OutboxRepository.fetchPending` performs an unlocked read (multi-replica workers will need `FOR UPDATE SKIP LOCKED` or an in-flight lease transition).
-- **Offline-first KMP store-and-forward queue:** `OfflinePaymentQueue` in `shared/src/commonMain` uses pure Kotlin (`kotlinx.serialization` + `kotlinx.datetime`) so it compiles identically on Android, Desktop, and Wasm without platform storage lock-in. It preserves FIFO order, deduplicates by `idempotencyKey`, supports backoff + DLQ, and exposes `exportJson()`/`importJson()` for host-app persistence. *Status:* currently standalone and exercised via `commonTest`; it is not yet wired into `PaymentRepositoryImpl`.
-- **API contract tracking:** Public REST, webhook, and KMP SDK contracts are documented in [docs/public-api-contract.md](./docs/public-api-contract.md) instead of enabling `binary-compatibility-validator` prematurely on a multi-target KMP + Compose + Wasm + Room graph.
+- **Double-entry journal + cached wallet balance:** Each `pay` debits the customer account and credits `merchant-clearing` (`00000000-0000-0000-0000-000000000002`), updating the customer's cached balance conditionally and incrementing the clearing balance with strict lock ordering (`customer -> clearing`) to prevent deadlocks. Each `credit`/adjustment posts `DEBIT treasury` (`00000000-0000-0000-0000-000000000001`) / `CREDIT account`; the treasury position lives authoritatively in `ledger_lines`.
+- **Transactional Outbox vs. dual-write:** `PaymentRepository.pay` commits balance update, transaction row, double-entry journal, and `outbox_events` row (`payment.completed`) atomically. Dual-writing directly to webhooks inside the HTTP handler risks phantom events on rollback or lost events on timeouts.
+- **`Idempotency-Key` semantics:** Resolved from the non-blank `Idempotency-Key` header (falling back to body `idempotencyKey`). Replays must match `(accountId, amountCents, type)` or return `409 Conflict`. Concurrent `23505` races roll back cleanly and re-read the winning transaction.
+- **HMAC-SHA256 webhooks & Dead-Letter Queue (DLQ):** `HmacSigner` signs webhook payloads as `sha256=<hex>` and verifies with constant-time `MessageDigest.isEqual`. `WebhookDispatcher` claims rows via `claimPending` (`FOR UPDATE SKIP LOCKED` on PostgreSQL + lease window), applies deterministic exponential backoff via `RetryPolicy` (`min(maxDelayMs, baseDelayMs * 2^(attempt - 1))`), and transitions exhausted rows to `DEAD_LETTER`.
+- **Offline-first KMP store-and-forward queue:** `OfflinePaymentQueue` in `shared/src/commonMain` uses pure Kotlin (`kotlinx.serialization` + `kotlinx.datetime`) across Android, Desktop, and Wasm with FIFO ordering, `idempotencyKey` deduplication, backoff, DLQ, and `exportJson()`/`importJson()`.
+- **API contract tracking:** Formal REST spec in [docs/openapi.yaml](./docs/openapi.yaml) plus cross-layer contract notes in [docs/public-api-contract.md](./docs/public-api-contract.md).
 
 ### Load testing with `k6`
 
-A runnable script is provided at `loadtest/k6_ledger.js` targeting `POST /api/v1/payments` with unique `Idempotency-Key` headers. Real benchmark results have not been collected yet — run it against your own environment to capture baselines. The script treats HTTP `400` as an expected status so `http_req_failed` does not trip once the demo account balance runs out; seed a higher balance or reset between runs to measure sustained debits:
+A runnable script is provided at `loadtest/k6_ledger.js` targeting `POST /api/v1/payments` with unique `Idempotency-Key` headers. Real benchmark results have not been collected yet — run it against your own environment to capture baselines:
 
 ```bash
 k6 run -e BASE_URL=http://localhost:8080 -e ACCOUNT_ID=<uuid> -e VUS=10 -e DURATION=30s loadtest/k6_ledger.js
@@ -159,6 +165,7 @@ k6 run -e BASE_URL=http://localhost:8080 -e ACCOUNT_ID=<uuid> -e VUS=10 -e DURAT
 
 ## Docs
 
+- [OpenAPI 3.0 Spec](./docs/openapi.yaml)
 - [Architecture](./docs/architecture.md)
 - [ADR 001 — Offline-first statement](./docs/adr/001-offline-first-statement.md)
 - [Public API Contract](./docs/public-api-contract.md)

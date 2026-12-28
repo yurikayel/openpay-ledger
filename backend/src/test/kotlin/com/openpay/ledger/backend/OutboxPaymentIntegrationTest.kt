@@ -2,6 +2,8 @@ package com.openpay.ledger.backend
 
 import com.openpay.ledger.backend.db.AccountsTable
 import com.openpay.ledger.backend.db.AuditEventsTable
+import com.openpay.ledger.backend.db.JournalEntriesTable
+import com.openpay.ledger.backend.db.LedgerLinesTable
 import com.openpay.ledger.backend.db.OutboxEventsTable
 import com.openpay.ledger.backend.db.TransactionsTable
 import com.openpay.ledger.backend.model.OutboxEventStatus
@@ -35,6 +37,8 @@ class OutboxPaymentIntegrationTest {
             TransactionsTable,
             AuditEventsTable,
             OutboxEventsTable,
+            JournalEntriesTable,
+            LedgerLinesTable,
         )
         transaction {
             accountId = UUID.randomUUID()
@@ -90,6 +94,23 @@ class OutboxPaymentIntegrationTest {
         }
         assertEquals(0L, transaction { TransactionsTable.selectAll().count() })
         assertEquals(0L, transaction { OutboxEventsTable.selectAll().count() })
+        assertEquals(0L, transaction { JournalEntriesTable.selectAll().count() })
+        assertEquals(0L, transaction { LedgerLinesTable.selectAll().count() })
+    }
+
+    @Test
+    fun claimPendingLeasesRowsSoImmediateSecondClaimSkipsThem() {
+        val base = OffsetDateTime.parse("2026-01-01T12:00:00Z")
+        val id = outbox.enqueue(OutboxDraft("payment", UUID.randomUUID(), "e1", "{}"), now = base)
+
+        val first = outbox.claimPending(now = base, limit = 10, leaseSeconds = 30)
+        assertEquals(listOf(id.toString()), first.map { it.id })
+
+        val immediate = outbox.claimPending(now = base.plusSeconds(10), limit = 10, leaseSeconds = 30)
+        assertTrue(immediate.isEmpty())
+
+        val afterLease = outbox.claimPending(now = base.plusSeconds(30), limit = 10, leaseSeconds = 30)
+        assertEquals(listOf(id.toString()), afterLease.map { it.id })
     }
 
     @Test
