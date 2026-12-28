@@ -33,6 +33,8 @@ export interface ReconciliationReport {
 
 export type OutboxEventStatus = 'PENDING' | 'SENT' | 'FAILED' | 'DEAD_LETTER';
 
+export type OutboxStatusFilter = OutboxEventStatus | 'ALL';
+
 export interface OutboxEvent {
   id: string;
   aggregateType: string;
@@ -45,4 +47,24 @@ export interface OutboxEvent {
   nextAttemptAtIso: string;
   lastError: string | null;
   createdAtIso: string;
+}
+
+export interface OutboxEventSummary {
+  id: string;
+  aggregateType: string;
+  aggregateId: string;
+  eventType: string;
+  status: OutboxEventStatus;
+  attempts: number;
+  maxAttempts: number;
+  nextAttemptAtIso: string;
+  lastError: string | null;
+  createdAtIso: string;
+  updatedAtIso: string;
+}
+
+export interface OutboxEventList {
+  events: OutboxEventSummary[];
+  statusFilter: OutboxEventStatus | null;
+  limit: number;
 }

@@ -4,6 +4,7 @@ import com.openpay.ledger.backend.db.AuditEventsTable
 import com.openpay.ledger.backend.db.OutboxEventsTable
 import com.openpay.ledger.backend.model.OutboxEventDto
 import com.openpay.ledger.backend.model.OutboxEventStatus
+import com.openpay.ledger.backend.model.OutboxEventSummaryDto
 import org.jetbrains.exposed.sql.ResultRow
 import org.jetbrains.exposed.sql.SortOrder
 import org.jetbrains.exposed.sql.and
@@ -36,6 +37,10 @@ class OutboxRepository {
     companion object {
         const val DEFAULT_MAX_ATTEMPTS = 5
         const val DEFAULT_LEASE_SECONDS = 30L
+        const val DEFAULT_LIST_LIMIT = 50
+        const val MAX_LIST_LIMIT = 200
+        const val MAX_LAST_ERROR_LENGTH = 500
+        private val NEWLINE_REGEX = Regex("[\\r\\n]+")
         private val RETRYABLE_STATUSES = listOf(
             OutboxEventStatus.PENDING.name,
             OutboxEventStatus.FAILED.name,
@@ -123,6 +128,29 @@ class OutboxRepository {
             .selectAll()
             .where { OutboxEventsTable.status inList statuses.map { it.name } }
             .count()
+    }
+
+    /**
+     * Lists safe operational summaries (omitting raw payload and truncating `lastError`),
+     * ordered deterministically by `created_at DESC, id DESC`.
+     */
+    fun listSummaries(
+        status: OutboxEventStatus? = null,
+        limit: Int = DEFAULT_LIST_LIMIT,
+    ): List<OutboxEventSummaryDto> = transaction {
+        require(limit in 1..MAX_LIST_LIMIT) { "limit must be between 1 and $MAX_LIST_LIMIT" }
+        val query = if (status != null) {
+            OutboxEventsTable.selectAll().where { OutboxEventsTable.status eq status.name }
+        } else {
+            OutboxEventsTable.selectAll()
+        }
+        query
+            .orderBy(
+                OutboxEventsTable.createdAt to SortOrder.DESC,
+                OutboxEventsTable.id to SortOrder.DESC,
+            )
+            .limit(limit)
+            .map(::rowToSummaryDto)
     }
 
     fun markSent(id: UUID, now: OffsetDateTime = OffsetDateTime.now()): Boolean = transaction {
@@ -262,6 +290,30 @@ class OutboxRepository {
         lastError = row[OutboxEventsTable.lastError],
         createdAtIso = row[OutboxEventsTable.createdAt].format(DateTimeFormatter.ISO_OFFSET_DATE_TIME),
     )
+
+    private fun rowToSummaryDto(row: ResultRow): OutboxEventSummaryDto = OutboxEventSummaryDto(
+        id = row[OutboxEventsTable.id].toString(),
+        aggregateType = row[OutboxEventsTable.aggregateType],
+        aggregateId = row[OutboxEventsTable.aggregateId].toString(),
+        eventType = row[OutboxEventsTable.eventType],
+        status = OutboxEventStatus.valueOf(row[OutboxEventsTable.status]),
+        attempts = row[OutboxEventsTable.attempts],
+        maxAttempts = row[OutboxEventsTable.maxAttempts],
+        nextAttemptAtIso = row[OutboxEventsTable.nextAttemptAt].format(DateTimeFormatter.ISO_OFFSET_DATE_TIME),
+        lastError = sanitizeLastError(row[OutboxEventsTable.lastError]),
+        createdAtIso = row[OutboxEventsTable.createdAt].format(DateTimeFormatter.ISO_OFFSET_DATE_TIME),
+        updatedAtIso = row[OutboxEventsTable.updatedAt].format(DateTimeFormatter.ISO_OFFSET_DATE_TIME),
+    )
+
+    private fun sanitizeLastError(raw: String?): String? {
+        if (raw.isNullOrBlank()) return null
+        val singleLine = raw.replace(NEWLINE_REGEX, " ").trim()
+        return if (singleLine.length <= MAX_LAST_ERROR_LENGTH) {
+            singleLine
+        } else {
+            singleLine.substring(0, MAX_LAST_ERROR_LENGTH) + "..."
+        }
+    }
 
     private fun resultSetToDto(rs: ResultSet): OutboxEventDto = OutboxEventDto(
         id = rs.getObject("id", UUID::class.java).toString(),

@@ -73,6 +73,28 @@ data class OutboxEventDto(
 )
 
 @Serializable
+data class OutboxEventSummaryDto(
+    val id: String,
+    val aggregateType: String,
+    val aggregateId: String,
+    val eventType: String,
+    val status: OutboxEventStatus,
+    val attempts: Int,
+    val maxAttempts: Int,
+    val nextAttemptAtIso: String,
+    val lastError: String? = null,
+    val createdAtIso: String,
+    val updatedAtIso: String,
+)
+
+@Serializable
+data class OutboxEventListDto(
+    val events: List<OutboxEventSummaryDto>,
+    val statusFilter: OutboxEventStatus? = null,
+    val limit: Int,
+)
+
+@Serializable
 data class PaymentCompletedPayload(
     val transactionId: String,
     val accountId: String,
