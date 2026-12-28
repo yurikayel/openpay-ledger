@@ -6,26 +6,34 @@ import com.openpay.ledger.backend.model.HealthResponseDto
 import com.openpay.ledger.backend.model.OutboxEventListDto
 import com.openpay.ledger.backend.model.OutboxEventStatus
 import com.openpay.ledger.backend.model.PaymentRequestDto
+import com.openpay.ledger.backend.model.RefundRequestDto
 import com.openpay.ledger.backend.observability.LedgerMetrics
+import com.openpay.ledger.backend.observability.RefundOutcomeMetric
 import com.openpay.ledger.backend.repo.AccountRepository
 import com.openpay.ledger.backend.repo.AuditRepository
 import com.openpay.ledger.backend.repo.LedgerRepository
 import com.openpay.ledger.backend.repo.OutboxRepository
 import com.openpay.ledger.backend.repo.PaymentRepository
+import com.openpay.ledger.backend.repo.RefundOutcome
+import com.openpay.ledger.backend.repo.RefundRepository
 import com.openpay.ledger.backend.repo.ReplayOutcome
 import com.openpay.ledger.backend.repo.StatementRepository
 import com.openpay.ledger.backend.security.AdminAuthConfig
 import com.openpay.ledger.backend.security.authorizeAdmin
 import io.ktor.http.ContentType
 import io.ktor.http.HttpStatusCode
+import io.ktor.server.application.ApplicationCall
 import io.ktor.server.plugins.callid.callId
 import io.ktor.server.request.receive
+import io.ktor.server.request.receiveText
 import io.ktor.server.response.respond
 import io.ktor.server.response.respondText
 import io.ktor.server.routing.Route
 import io.ktor.server.routing.get
 import io.ktor.server.routing.patch
 import io.ktor.server.routing.post
+import kotlinx.serialization.SerializationException
+import kotlinx.serialization.json.Json
 import org.jetbrains.exposed.sql.transactions.transaction
 import java.util.UUID
 
@@ -33,6 +41,7 @@ private val accounts = AccountRepository()
 private val statements = StatementRepository()
 private val ledger = LedgerRepository()
 private val defaultPayments = PaymentRepository(ledger = ledger)
+private val defaultRefunds = RefundRepository(ledger = ledger)
 private val audit = AuditRepository()
 private val PROMETHEUS_CONTENT_TYPE = ContentType.parse("text/plain; version=0.0.4; charset=utf-8")
 
@@ -110,11 +119,73 @@ fun Route.configureMetricsRoutes(metrics: LedgerMetrics) {
     }
 }
 
-fun Route.configurePaymentRoutes(payments: PaymentRepository = defaultPayments) {
+fun Route.configurePaymentRoutes(
+    payments: PaymentRepository = defaultPayments,
+    refunds: RefundRepository = defaultRefunds,
+    metrics: LedgerMetrics? = null,
+    adminAuthConfig: AdminAuthConfig = AdminAuthConfig(),
+) {
     post("/api/v1/payments") {
         val request = call.receive<PaymentRequestDto>()
         val key = call.request.headers["Idempotency-Key"]
         call.respond(payments.pay(request, key, requestId = call.callId))
+    }
+    post("/api/v1/payments/{id}/refund") {
+        val actor = call.authorizeAdmin(adminAuthConfig) ?: return@post
+        val paymentId = parsePaymentUuid(call.parameters["id"], metrics)
+            ?: return@post call.respond(HttpStatusCode.BadRequest, ApiError("Invalid payment id"))
+        val parsedBody = receiveRefundBodyOrRespondError(call, metrics) ?: return@post
+        val headerKey = call.request.headers["Idempotency-Key"]
+        respondRefundOutcome(
+            call,
+            refunds.refund(paymentId, headerKey, parsedBody.request, actor = actor, requestId = call.callId),
+        )
+    }
+}
+
+private data class ParsedRefundBody(val request: RefundRequestDto?)
+
+private fun parsePaymentUuid(rawId: String?, metrics: LedgerMetrics?): UUID? {
+    if (rawId.isNullOrBlank()) {
+        metrics?.recordRefundOutcome(RefundOutcomeMetric.INVALID)
+        return null
+    }
+    return try {
+        UUID.fromString(rawId)
+    } catch (_: IllegalArgumentException) {
+        metrics?.recordRefundOutcome(RefundOutcomeMetric.INVALID)
+        null
+    }
+}
+
+private val refundJson = Json { ignoreUnknownKeys = true; isLenient = true }
+
+private suspend fun receiveRefundBodyOrRespondError(
+    call: ApplicationCall,
+    metrics: LedgerMetrics?,
+): ParsedRefundBody? = try {
+    val raw = call.receiveText()
+    if (raw.isBlank()) {
+        ParsedRefundBody(null)
+    } else {
+        ParsedRefundBody(refundJson.decodeFromString(RefundRequestDto.serializer(), raw))
+    }
+} catch (_: SerializationException) {
+    metrics?.recordRefundOutcome(RefundOutcomeMetric.INVALID)
+    call.respond(HttpStatusCode.BadRequest, ApiError("Invalid refund request body"))
+    null
+} catch (_: IllegalArgumentException) {
+    metrics?.recordRefundOutcome(RefundOutcomeMetric.INVALID)
+    call.respond(HttpStatusCode.BadRequest, ApiError("Invalid refund request body"))
+    null
+}
+
+private suspend fun respondRefundOutcome(call: ApplicationCall, outcome: RefundOutcome) {
+    when (outcome) {
+        is RefundOutcome.Refunded -> call.respond(HttpStatusCode.OK, outcome.result)
+        RefundOutcome.NotFound -> call.respond(HttpStatusCode.NotFound, ApiError("Payment not found"))
+        is RefundOutcome.Conflict -> call.respond(HttpStatusCode.Conflict, ApiError(outcome.message))
+        is RefundOutcome.Invalid -> call.respond(HttpStatusCode.BadRequest, ApiError(outcome.message))
     }
 }
 

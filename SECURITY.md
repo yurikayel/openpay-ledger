@@ -7,7 +7,7 @@ Security fixes apply to the default branch (`master`) of this repository. This p
 ## Security Controls
 
 ### Fail-Closed Administrative Authentication
-- Administrative endpoints (`GET /api/v1/audit`, `GET /api/v1/admin/reconcile`, `GET /api/v1/admin/outbox`, `POST /api/v1/admin/outbox/{id}/replay`, and `PATCH /api/v1/accounts/{id}/status`) require `X-Admin-Api-Key`.
+- Administrative endpoints (`POST /api/v1/payments/{id}/refund`, `GET /api/v1/audit`, `GET /api/v1/admin/reconcile`, `GET /api/v1/admin/outbox`, `POST /api/v1/admin/outbox/{id}/replay`, and `PATCH /api/v1/accounts/{id}/status`) require `X-Admin-Api-Key`.
 - `GET /api/v1/audit` is bounded (`limit` `1..200`, default `50`) and strictly validates optional exact-match `actor` / `action` filters against duplicate, blank, oversized, or disallowed characters (`400 Bad Request`).
 - When `OPENPAY_ADMIN_API_KEY` is unset, the backend **fails closed** and returns `503 Service Unavailable` unless `OPENPAY_ALLOW_INSECURE_ADMIN=true` is explicitly configured for local development.
 - Keys are verified in constant time using SHA-256 digests and `MessageDigest.isEqual` to avoid leaking key contents or length via timing differences.
@@ -21,6 +21,7 @@ Security fixes apply to the default branch (`master`) of this repository. This p
 ### Append-Only Double-Entry Ledger
 - PostgreSQL 16 migrations (`V2__double_entry.sql`) attach `BEFORE UPDATE OR DELETE` triggers (`prevent_ledger_mutation()`) to `journal_entries` and `ledger_lines`, enforcing append-only immutability at the database layer.
 - Every posting validates `SUM(DEBIT) == SUM(CREDIT)` inside the same ACID transaction as the balance update and outbox event insert.
+- Compensating refunds (`POST /api/v1/payments/{id}/refund`) never update or delete existing ledger rows; they transition `transactions.status` atomically (`COMPLETED -> REFUNDED`) and append a balanced `REFUND` journal entry (`DEBIT clearing`, `CREDIT customer`), emitting both `PAYMENT_REFUNDED` outbox and audit events with sanitized actor attribution.
 
 ### Conditional Debit Updates & Idempotency
 - Debits execute a single atomic conditional update:

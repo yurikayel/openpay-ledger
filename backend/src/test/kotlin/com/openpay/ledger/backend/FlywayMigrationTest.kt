@@ -25,7 +25,7 @@ import kotlin.test.assertTrue
 
 class FlywayMigrationTest {
     @Test
-    fun flywayAppliesV1AndV2AndImmutabilityTriggersBlockMutation() {
+    fun flywayAppliesV1ToV3AndImmutabilityTriggersBlockMutation() {
         assumeTrue(
             "Skipping Flyway PostgreSQL verification when OPENPAY_TEST_JDBC_URL is not PostgreSQL",
             TestDatabase.isExternalPostgreSql(),
@@ -49,7 +49,7 @@ class FlywayMigrationTest {
                 }
             }.orEmpty()
         }
-        assertEquals(listOf("1", "2"), appliedVersions)
+        assertEquals(listOf("1", "2", "3"), appliedVersions)
 
         val seededIds = transaction {
             AccountsTable.selectAll()
@@ -87,6 +87,33 @@ class FlywayMigrationTest {
                 lines = listOf(
                     LedgerLineSpec(SystemAccounts.TREASURY_ID, LedgerDirection.DEBIT, 500L),
                     LedgerLineSpec(accountId, LedgerDirection.CREDIT, 500L),
+                ),
+            ),
+        )
+
+        // Verify V3 check constraints allow REFUNDED status and REFUND journal entry type.
+        val refundTxId = UUID.randomUUID()
+        transaction {
+            TransactionsTable.insert {
+                it[id] = refundTxId
+                it[TransactionsTable.accountId] = accountId
+                it[type] = "DEBIT"
+                it[amount] = 200L
+                it[counterparty] = "V3 Check"
+                it[idempotencyKey] = "flyway-v3-tx-${UUID.randomUUID()}"
+                it[status] = "REFUNDED"
+                it[createdAt] = OffsetDateTime.now()
+            }
+        }
+        LedgerRepository().recordEntry(
+            JournalEntryDraft(
+                transactionId = refundTxId,
+                idempotencyKey = "flyway-v3-refund-${UUID.randomUUID()}",
+                entryType = JournalEntryType.REFUND,
+                description = "V3 check constraint verification",
+                lines = listOf(
+                    LedgerLineSpec(SystemAccounts.MERCHANT_CLEARING_ID, LedgerDirection.DEBIT, 200L),
+                    LedgerLineSpec(accountId, LedgerDirection.CREDIT, 200L),
                 ),
             ),
         )

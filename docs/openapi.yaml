@@ -10,7 +10,7 @@ info:
     Every request supports correlation ID propagation via the `X-Request-Id` header
     (validated against `^[A-Za-z0-9._-]{1,64}$`; missing, duplicated, or invalid values are replaced
     with a generated UUID, echoed on responses, logged in structured access logs, and propagated
-    into `payment.completed` outbox event payloads).
+    into `payment.completed` and `PAYMENT_REFUNDED` outbox event payloads).
 servers:
   - url: http://localhost:8080
     description: Local development server
@@ -40,6 +40,7 @@ paths:
       description: |
         Exposes JVM/Ktor metrics via Micrometer together with OpenPay business metrics:
         `openpay_payments_total{outcome="accepted|idempotent|insufficient_funds|conflict|invalid"}`,
+        `openpay_refunds_total{status="accepted|idempotent|conflict|not_found|invalid"}`,
         `openpay_credits_total`, `openpay_outbox_pending`, `openpay_outbox_dlq`,
         and `openpay_outbox_replayed_total`.
       operationId: getMetrics
@@ -231,6 +232,90 @@ paths:
                 $ref: '#/components/schemas/ApiError'
         '503':
           description: Database unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+
+  /api/v1/payments/{id}/refund:
+    post:
+      summary: Execute an idempotent double-entry compensating refund
+      description: |
+        Atomically transitions a `COMPLETED` debit payment to `REFUNDED` via conditional `UPDATE`,
+        debits the merchant clearing system account, credits the customer account, appends a
+        balanced compensating `REFUND` journal entry (`DEBIT clearing`, `CREDIT account`) without
+        mutating existing ledger rows, enqueues a `PAYMENT_REFUNDED` outbox event carrying
+        `requestId`, records a `PAYMENT_REFUNDED` audit event, and increments
+        `openpay_refunds_total`.
+      operationId: refundPayment
+      security:
+        - ApiKeyAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: UUID of the original debit payment transaction to refund.
+          schema:
+            type: string
+            format: uuid
+        - $ref: '#/components/parameters/AdminActor'
+        - $ref: '#/components/parameters/RequestId'
+        - name: Idempotency-Key
+          in: header
+          required: false
+          description: |
+            Optional idempotency key header. When present and non-blank, takes precedence over
+            `idempotencyKey` in the request body. At least one of the header or body field must
+            be provided. Replays with the same key and payment ID return the original refund
+            result without double-crediting.
+          schema:
+            type: string
+            maxLength: 128
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RefundRequestDto'
+      responses:
+        '200':
+          description: Payment refunded (or replayed idempotently)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RefundResultDto'
+        '400':
+          description: Invalid payment ID, malformed body, or missing/oversized idempotencyKey or reason
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '401':
+          description: Missing or blank X-Admin-Api-Key header
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '403':
+          description: Invalid X-Admin-Api-Key header
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '404':
+          description: Payment not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '409':
+          description: Payment already refunded with a different key, non-refundable transaction, or idempotency key conflict
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '503':
+          description: Admin authentication is not configured (fail-closed)
           content:
             application/json:
               schema:
@@ -607,6 +692,42 @@ components:
           type: integer
           format: int64
 
+    RefundRequestDto:
+      type: object
+      properties:
+        idempotencyKey:
+          type: string
+          maxLength: 128
+          nullable: true
+        reason:
+          type: string
+          maxLength: 200
+          nullable: true
+
+    RefundResultDto:
+      type: object
+      required: [paymentId, refundJournalEntryId, accountId, amountCents, newBalanceCents, status]
+      properties:
+        paymentId:
+          type: string
+          format: uuid
+        refundJournalEntryId:
+          type: string
+          format: uuid
+        accountId:
+          type: string
+          format: uuid
+        amountCents:
+          type: integer
+          format: int64
+          minimum: 1
+        newBalanceCents:
+          type: integer
+          format: int64
+        status:
+          type: string
+          enum: [REFUNDED]
+
     BlockAccountRequest:
       type: object
       required: [blocked]
@@ -672,7 +793,7 @@ components:
           nullable: true
         entryType:
           type: string
-          enum: [PAYMENT, CREDIT, ADJUSTMENT]
+          enum: [PAYMENT, CREDIT, ADJUSTMENT, REFUND]
         description:
           type: string
         createdAtIso:

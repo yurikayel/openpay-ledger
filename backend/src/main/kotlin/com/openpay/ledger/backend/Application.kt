@@ -8,6 +8,7 @@ import com.openpay.ledger.backend.repo.IdempotencyConflictException
 import com.openpay.ledger.backend.repo.LedgerRepository
 import com.openpay.ledger.backend.repo.OutboxRepository
 import com.openpay.ledger.backend.repo.PaymentRepository
+import com.openpay.ledger.backend.repo.RefundRepository
 import com.openpay.ledger.backend.routes.checkDatabaseConnection
 import com.openpay.ledger.backend.routes.configureAccountRoutes
 import com.openpay.ledger.backend.routes.configureAdminRoutes
@@ -76,6 +77,11 @@ fun Application.module(
         ledger = ledger,
         metrics = metrics,
     )
+    val refunds = RefundRepository(
+        outbox = outboxRepository,
+        ledger = ledger,
+        metrics = metrics,
+    )
     install(MicrometerMetrics) {
         registry = metrics.registry
     }
@@ -116,7 +122,12 @@ fun Application.module(
         configureHealthRoutes(dbHealthCheck = dbHealthCheck)
         configureMetricsRoutes(metrics = metrics)
         configureAccountRoutes(adminAuthConfig = adminAuthConfig)
-        configurePaymentRoutes(payments = payments)
+        configurePaymentRoutes(
+            payments = payments,
+            refunds = refunds,
+            metrics = metrics,
+            adminAuthConfig = adminAuthConfig,
+        )
         configureAdminRoutes(
             ledger = ledger,
             outbox = outboxRepository,

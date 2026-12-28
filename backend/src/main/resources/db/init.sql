@@ -19,7 +19,7 @@ CREATE TABLE transactions (
     amount          BIGINT NOT NULL CHECK (amount > 0),
     counterparty    TEXT,
     idempotency_key TEXT UNIQUE,
-    status          TEXT NOT NULL DEFAULT 'COMPLETED' CHECK (status IN ('PENDING', 'COMPLETED', 'FAILED')),
+    status          TEXT NOT NULL DEFAULT 'COMPLETED' CHECK (status IN ('PENDING', 'COMPLETED', 'FAILED', 'REFUNDED')),
     created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
@@ -56,7 +56,7 @@ CREATE TABLE journal_entries (
     id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     transaction_id  UUID REFERENCES transactions(id),
     idempotency_key TEXT UNIQUE,
-    entry_type      TEXT NOT NULL CHECK (entry_type IN ('PAYMENT', 'CREDIT', 'ADJUSTMENT')),
+    entry_type      TEXT NOT NULL CHECK (entry_type IN ('PAYMENT', 'CREDIT', 'ADJUSTMENT', 'REFUND')),
     description     TEXT NOT NULL,
     created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );

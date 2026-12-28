@@ -9,12 +9,13 @@ Formal schema: [openapi.yaml](./openapi.yaml)
 | Method | Path | Headers | Notes |
 | --- | --- | --- | --- |
 | `GET` | `/health` | — | Executes `SELECT 1`; returns `200` `{"status":"ok","database":"up"}` or `503` `{"status":"degraded","database":"down"}` |
-| `GET` | `/metrics` | — | Prometheus text exposition format (`0.0.4`) with JVM/Ktor and OpenPay business metrics (`openpay_payments_total`, `openpay_credits_total`, `openpay_outbox_pending`, `openpay_outbox_dlq`, `openpay_outbox_replayed_total`) |
+| `GET` | `/metrics` | — | Prometheus text exposition format (`0.0.4`) with JVM/Ktor and OpenPay business metrics (`openpay_payments_total`, `openpay_refunds_total`, `openpay_credits_total`, `openpay_outbox_pending`, `openpay_outbox_dlq`, `openpay_outbox_replayed_total`) |
 | `GET` | `/api/v1/accounts` | — | Lists accounts (`AccountDto[]`), including system contra-accounts |
 | `GET` | `/api/v1/accounts/{id}` | — | Single account or `404` |
 | `GET` | `/api/v1/accounts/{id}/statement` | — | Transactions newest first (`TransactionDto[]`) |
 | `GET` | `/api/v1/accounts/{id}/journal` | — | Append-only double-entry journal entries and debit/credit totals (`AccountJournalDto`) or `404` |
 | `POST` | `/api/v1/payments` | `Idempotency-Key` (optional; falls back to body `idempotencyKey`), `X-Request-Id` (optional) | Atomic conditional debit (`amountCents > 0`) + transaction insert + balanced `journal_entries`/`ledger_lines` insert (`SUM(DEBIT) == SUM(CREDIT)`) + `outbox_events` insert; `400` on validation/insufficient funds/blocked/missing account, `409` on idempotency key payload mismatch |
+| `POST` | `/api/v1/payments/{id}/refund` | `X-Admin-Api-Key` (required when configured; fail-closed `503`), `X-Admin-Actor` (optional), `Idempotency-Key` (optional; falls back to body `idempotencyKey`), `X-Request-Id` (optional) | Atomic conditional `COMPLETED -> REFUNDED` update + compensating `REFUND` journal entry (`DEBIT clearing`, `CREDIT account`) + balance reversal + `PAYMENT_REFUNDED` outbox event (with `requestId`) + `PAYMENT_REFUNDED` audit event (`400` bad UUID/body/key, `401`/`403`/`503` auth, `404` unknown payment, `409` already refunded/non-refundable/key conflict) |
 | `PATCH` | `/api/v1/accounts/{id}/status` | `X-Admin-Api-Key` (required when configured; fail-closed `503`), `X-Admin-Actor` (optional) | Block/unblock account + audit trail (`401` missing/blank key, `403` invalid key, `503` unconfigured) |
 | `GET` | `/api/v1/audit` | `X-Admin-Api-Key` (required when configured; fail-closed `503`) | Audit events newest first (`AuditEventDto[]`), ordered `created_at DESC, id DESC`; optional query params `limit` (`1..200`, default `50`), `actor`, and `action` (validated exact match; `400` on invalid or duplicate values) |
 | `GET` | `/api/v1/admin/reconcile` | `X-Admin-Api-Key` (required when configured; fail-closed `503`) | Reconciles `accounts.balance` against `ledger_lines` and global debit/credit totals (`ReconciliationReportDto`) |
@@ -28,7 +29,7 @@ Formal schema: [openapi.yaml](./openapi.yaml)
 - **Multi-worker claiming:** `OutboxRepository.fetchPending` / `claimPending` use PostgreSQL `FOR UPDATE SKIP LOCKED` with lease advancement (`OUTBOX_LEASE_SECONDS`, default `30`), falling back cleanly to Exposed DSL on H2
 - **Worker lifecycle:** optional background worker wired in `Application.kt` via `OUTBOX_WORKER_ENABLED=true` (default `false`), stopped cleanly on `ApplicationStopped`
 - **Statuses:** `PENDING`, `SENT`, `FAILED`, `DEAD_LETTER`
-- **Event type emitted on payment:** `payment.completed` with `PaymentCompletedPayload` JSON (`transactionId`, `accountId`, `amountCents`, `counterparty`, `idempotencyKey`, `newBalanceCents`, `occurredAtIso`)
+- **Event types emitted:** `payment.completed` with `PaymentCompletedPayload` JSON (`transactionId`, `accountId`, `amountCents`, `counterparty`, `idempotencyKey`, `newBalanceCents`, `occurredAtIso`, `requestId`) and `PAYMENT_REFUNDED` with `PaymentRefundedPayload` JSON (`paymentId`, `refundJournalEntryId`, `accountId`, `amountCents`, `idempotencyKey`, `newBalanceCents`, `reason`, `occurredAtIso`, `requestId`)
 - **HTTP headers:** `X-OpenPay-Signature`, `X-OpenPay-Event-Id`, `X-OpenPay-Event-Type`
 - **Signature header format:** `sha256=<lowercase hex HMAC-SHA256(secret, payload)>`
 - **Verification:** constant-time `MessageDigest.isEqual` after prefix check
