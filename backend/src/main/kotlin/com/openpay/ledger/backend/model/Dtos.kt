@@ -37,6 +37,35 @@ data class PaymentResultDto(
 )
 
 @Serializable
+data class RefundRequestDto(
+    val idempotencyKey: String? = null,
+    val reason: String? = null,
+)
+
+@Serializable
+data class RefundResultDto(
+    val paymentId: String,
+    val refundJournalEntryId: String,
+    val accountId: String,
+    val amountCents: Long,
+    val newBalanceCents: Long,
+    val status: String,
+)
+
+@Serializable
+data class PaymentRefundedPayload(
+    val paymentId: String,
+    val refundJournalEntryId: String,
+    val accountId: String,
+    val amountCents: Long,
+    val idempotencyKey: String,
+    val newBalanceCents: Long,
+    val reason: String? = null,
+    val occurredAtIso: String,
+    val requestId: String? = null,
+)
+
+@Serializable
 data class AuditEventDto(
     val id: String,
     val actor: String,
@@ -117,6 +146,7 @@ enum class JournalEntryType {
     PAYMENT,
     CREDIT,
     ADJUSTMENT,
+    REFUND,
 }
 
 @Serializable

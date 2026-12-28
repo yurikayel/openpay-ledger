@@ -13,12 +13,21 @@ enum class PaymentOutcome(val tagValue: String) {
     INVALID("invalid"),
 }
 
+enum class RefundOutcomeMetric(val tagValue: String) {
+    ACCEPTED("accepted"),
+    IDEMPOTENT("idempotent"),
+    CONFLICT("conflict"),
+    NOT_FOUND("not_found"),
+    INVALID("invalid"),
+}
+
 class LedgerMetrics(
     val registry: PrometheusMeterRegistry = PrometheusMeterRegistry(PrometheusConfig.DEFAULT),
     private val outboxPendingProvider: () -> Long = { 0L },
     private val outboxDlqProvider: () -> Long = { 0L },
 ) {
     private var paymentCounters: Map<PaymentOutcome, Counter>? = null
+    private var refundCounters: Map<RefundOutcomeMetric, Counter>? = null
     private var creditsCounter: Counter? = null
     private var outboxReplayedCounter: Counter? = null
     private var gaugesRegistered: Boolean = false
@@ -30,6 +39,14 @@ class LedgerMetrics(
                 Counter.builder("openpay_payments_total")
                     .description("Total payment attempts grouped by outcome")
                     .tag("outcome", outcome.tagValue)
+                    .register(registry)
+            }
+        }
+        if (refundCounters == null) {
+            refundCounters = RefundOutcomeMetric.entries.associateWith { outcome ->
+                Counter.builder("openpay_refunds_total")
+                    .description("Total refund attempts grouped by status")
+                    .tag("status", outcome.tagValue)
                     .register(registry)
             }
         }
@@ -59,6 +76,11 @@ class LedgerMetrics(
     fun recordPaymentOutcome(outcome: PaymentOutcome) {
         ensureRegistered()
         paymentCounters!!.getValue(outcome).increment()
+    }
+
+    fun recordRefundOutcome(outcome: RefundOutcomeMetric) {
+        ensureRegistered()
+        refundCounters!!.getValue(outcome).increment()
     }
 
     fun recordCredit() {

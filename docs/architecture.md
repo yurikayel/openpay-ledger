@@ -31,7 +31,7 @@ flowchart LR
     Metrics["LedgerMetrics (Prometheus registry)"]
   end
 
-  subgraph db ["PostgreSQL 16 (Flyway V1/V2)"]
+  subgraph db ["PostgreSQL 16 (Flyway V1/V2/V3)"]
     Core["accounts, transactions, audit_events"]
     Ledger["journal_entries, ledger_lines (prevent_ledger_mutation trigger)"]
     Outbox["outbox_events"]
@@ -95,6 +95,7 @@ di/             kotlin-inject components (expect/actual engines)
 - **Health Probe (`GET /health`):** Executes `SELECT 1` and returns `200` (`{"status":"ok","database":"up"}`) or `503` (`{"status":"degraded","database":"down"}`).
 - **Metrics (`GET /metrics`):** Ktor `MicrometerMetrics` backed by `PrometheusMeterRegistry` exposes JVM/HTTP metrics plus OpenPay business metrics (`LedgerMetrics`):
   - `openpay_payments_total{outcome="accepted|idempotent|insufficient_funds|conflict|invalid"}`
+  - `openpay_refunds_total{status="accepted|idempotent|conflict|not_found|invalid"}`
   - `openpay_credits_total`
   - `openpay_outbox_pending`
   - `openpay_outbox_dlq`
@@ -102,7 +103,7 @@ di/             kotlin-inject components (expect/actual engines)
 
 ### Security (`AdminAuth.kt`)
 
-- Protected routes: `PATCH /api/v1/accounts/{id}/status`, `GET /api/v1/admin/reconcile`, and `POST /api/v1/admin/outbox/{id}/replay`.
+- Protected routes: `POST /api/v1/payments/{id}/refund`, `PATCH /api/v1/accounts/{id}/status`, `GET /api/v1/audit`, `GET /api/v1/admin/reconcile`, `GET /api/v1/admin/outbox`, and `POST /api/v1/admin/outbox/{id}/replay`.
 - **Fail-closed default:** If `OPENPAY_ADMIN_API_KEY` is unset, admin requests return `503 Service Unavailable` unless `OPENPAY_ALLOW_INSECURE_ADMIN=true` is explicitly enabled for local development.
 - **Constant-time verification:** Provided `X-Admin-Api-Key` headers are compared via SHA-256 digests and `MessageDigest.isEqual` (`401` when missing/blank, `403` when invalid).
 - **Audit actor attribution:** Optional `X-Admin-Actor` is sanitized to `[A-Za-z0-9._:@-]` and capped at 64 characters before recording in `audit_events`.
@@ -128,6 +129,7 @@ di/             kotlin-inject components (expect/actual engines)
 - On PostgreSQL (`DATABASE_URL` starting with `jdbc:postgresql:`), Flyway runs automatically at startup:
   - `V1__baseline.sql` — `accounts`, `transactions`, `audit_events`, `outbox_events`, and operational indexes.
   - `V2__double_entry.sql` — `journal_entries`, `ledger_lines`, `prevent_ledger_mutation()` triggers, and system contra-account seeds (`treasury` and `merchant-clearing`).
+  - `V3__compensating_refunds.sql` — extends `transactions.status` check constraint with `REFUNDED` and `journal_entries.entry_type` check constraint with `REFUND`.
 - H2 tests use Exposed `SchemaUtils.create` so `./gradlew :backend:test` runs with zero Docker setup. `backend/src/main/resources/db/init.sql` also exists as a combined schema + demo seed script.
 
 ## Admin Backoffice (`admin/`)
@@ -148,9 +150,11 @@ Formal contract: [openapi.yaml](./openapi.yaml) (verified against `Routes.kt` by
 | `GET` | `/api/v1/accounts/{id}/statement` | Public | Account transactions (newest first) |
 | `GET` | `/api/v1/accounts/{id}/journal` | Public | Double-entry journal entries and totals |
 | `POST` | `/api/v1/payments` | Public | Atomic idempotent debit (`Idempotency-Key`, `X-Request-Id`) |
+| `POST` | `/api/v1/payments/{id}/refund` | `X-Admin-Api-Key` | Atomic idempotent compensating refund (audited, `PAYMENT_REFUNDED` outbox) |
 | `GET` | `/api/v1/audit` | `X-Admin-Api-Key` | Audit trail (newest first, bounded & filterable) |
 | `PATCH` | `/api/v1/accounts/{id}/status` | `X-Admin-Api-Key` | Block/unblock account (audited) |
 | `GET` | `/api/v1/admin/reconcile` | `X-Admin-Api-Key` | Reconcile cached balances vs. `ledger_lines` |
+| `GET` | `/api/v1/admin/outbox` | `X-Admin-Api-Key` | Outbox event summaries (bounded & status-filterable) |
 | `POST` | `/api/v1/admin/outbox/{id}/replay` | `X-Admin-Api-Key` | Requeue `DEAD_LETTER` event to `PENDING` (audited) |
 
 \* Restrict `/metrics` at the ingress/network layer in production deployments.
