@@ -16,6 +16,7 @@ import com.openpay.ledger.backend.security.AdminAuthConfig
 import com.openpay.ledger.backend.security.authorizeAdmin
 import io.ktor.http.ContentType
 import io.ktor.http.HttpStatusCode
+import io.ktor.server.plugins.callid.callId
 import io.ktor.server.request.receive
 import io.ktor.server.response.respond
 import io.ktor.server.response.respondText
@@ -95,7 +96,7 @@ fun Route.configurePaymentRoutes(payments: PaymentRepository = defaultPayments) 
     post("/api/v1/payments") {
         val request = call.receive<PaymentRequestDto>()
         val key = call.request.headers["Idempotency-Key"]
-        call.respond(payments.pay(request, key))
+        call.respond(payments.pay(request, key, requestId = call.callId))
     }
 }
 

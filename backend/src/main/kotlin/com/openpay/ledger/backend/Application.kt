@@ -3,6 +3,7 @@ package com.openpay.ledger.backend
 import com.openpay.ledger.backend.db.DatabaseFactory
 import com.openpay.ledger.backend.model.OutboxEventStatus
 import com.openpay.ledger.backend.observability.LedgerMetrics
+import com.openpay.ledger.backend.observability.RequestId
 import com.openpay.ledger.backend.repo.IdempotencyConflictException
 import com.openpay.ledger.backend.repo.LedgerRepository
 import com.openpay.ledger.backend.repo.OutboxRepository
@@ -29,14 +30,23 @@ import io.ktor.server.application.install
 import io.ktor.server.engine.embeddedServer
 import io.ktor.server.metrics.micrometer.MicrometerMetrics
 import io.ktor.server.netty.Netty
+import io.ktor.server.plugins.callid.CallId
+import io.ktor.server.plugins.callid.callId
+import io.ktor.server.plugins.callid.callIdMdc
+import io.ktor.server.plugins.calllogging.CallLogging
+import io.ktor.server.plugins.calllogging.processingTimeMillis
 import io.ktor.server.plugins.contentnegotiation.ContentNegotiation
 import io.ktor.server.plugins.cors.routing.CORS
 import io.ktor.server.plugins.statuspages.StatusPages
+import io.ktor.server.request.httpMethod
+import io.ktor.server.request.path
 import io.ktor.server.response.respond
 import io.ktor.server.routing.routing
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import org.slf4j.LoggerFactory
+import org.slf4j.event.Level
+import java.util.UUID
 
 @Serializable
 data class ApiError(val error: String)
@@ -69,6 +79,7 @@ fun Application.module(
     install(MicrometerMetrics) {
         registry = metrics.registry
     }
+    configureRequestCorrelationAndLogging()
     metrics.ensureRegistered()
     install(ContentNegotiation) {
         json(Json { ignoreUnknownKeys = true; isLenient = true })
@@ -82,6 +93,8 @@ fun Application.module(
         allowHeader("Idempotency-Key")
         allowHeader(AdminAuth.HEADER_ADMIN_API_KEY)
         allowHeader(AdminAuth.HEADER_ADMIN_ACTOR)
+        allowHeader(RequestId.HEADER_NAME)
+        exposeHeader(RequestId.HEADER_NAME)
         allowMethod(HttpMethod.Get)
         allowMethod(HttpMethod.Post)
         allowMethod(HttpMethod.Patch)
@@ -94,7 +107,8 @@ fun Application.module(
         exception<IdempotencyConflictException> { call, cause ->
             call.respond(HttpStatusCode.Conflict, ApiError(cause.message ?: "Idempotency key conflict"))
         }
-        exception<Throwable> { call, _ ->
+        exception<Throwable> { call, cause ->
+            logger.error("Unhandled request error", cause)
             call.respond(HttpStatusCode.InternalServerError, ApiError("Internal server error"))
         }
     }
@@ -111,6 +125,28 @@ fun Application.module(
         )
     }
     wireOutboxWorker(outboxWorkerConfig, outboxRepository)
+}
+
+private fun Application.configureRequestCorrelationAndLogging() {
+    install(CallId) {
+        retrieve { call -> RequestId.extractFromHeaders(call.request.headers) }
+        generate { UUID.randomUUID().toString() }
+        verify { callId -> RequestId.isValid(callId) }
+        replyToHeader(RequestId.HEADER_NAME)
+    }
+    install(CallLogging) {
+        level = Level.INFO
+        callIdMdc(RequestId.MDC_KEY)
+        format { call ->
+            RequestId.formatAccessLog(
+                requestId = call.callId,
+                method = call.request.httpMethod.value,
+                path = call.request.path(),
+                status = call.response.status()?.value,
+                durationMs = call.processingTimeMillis(),
+            )
+        }
+    }
 }
 
 private fun defaultLedgerMetrics(outbox: OutboxRepository): LedgerMetrics = LedgerMetrics(

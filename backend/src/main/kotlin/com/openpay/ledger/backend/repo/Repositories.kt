@@ -108,7 +108,7 @@ class PaymentRepository(
         const val TYPE_CREDIT = "CREDIT"
     }
 
-    fun pay(request: PaymentRequestDto, headerKey: String?): PaymentResultDto {
+    fun pay(request: PaymentRequestDto, headerKey: String?, requestId: String? = null): PaymentResultDto {
         val (accountId, key) = try {
             require(request.amountCents > 0) { "amountCents must be positive" }
             val resolvedKey = headerKey?.takeIf { it.isNotBlank() } ?: request.idempotencyKey
@@ -121,7 +121,7 @@ class PaymentRepository(
 
         return try {
             val outcome = runIdempotent(key, accountId, request.amountCents, TYPE_DEBIT) {
-                executePayment(accountId, request, key)
+                executePayment(accountId, request, key, requestId)
             }
             metrics?.recordPaymentOutcome(
                 if (outcome.replayed) PaymentOutcome.IDEMPOTENT else PaymentOutcome.ACCEPTED,
@@ -187,6 +187,7 @@ class PaymentRepository(
         accountId: UUID,
         request: PaymentRequestDto,
         key: String,
+        requestId: String?,
     ): IdempotentResult = transaction {
         findExistingTransaction(key, accountId, request.amountCents, TYPE_DEBIT)
             ?.let { return@transaction IdempotentResult(it, replayed = true) }
@@ -195,7 +196,7 @@ class PaymentRepository(
         val (newBalance, currency) = debitAccount(accountId, request.amountCents, now)
         val txId = insertTransaction(accountId, TYPE_DEBIT, request.amountCents, request.counterparty, key, now)
         recordClearingCredit(accountId, txId, request, key, currency, now)
-        enqueuePaymentOutbox(txId, request, key, newBalance, now)
+        enqueuePaymentOutbox(txId, request, key, newBalance, now, requestId)
 
         IdempotentResult(PaymentResultDto(transactionId = txId.toString(), newBalanceCents = newBalance), replayed = false)
     }
@@ -369,6 +370,7 @@ class PaymentRepository(
         key: String,
         newBalance: Long,
         now: OffsetDateTime,
+        requestId: String?,
     ) {
         val eventPayload = PaymentCompletedPayload(
             transactionId = txId.toString(),
@@ -378,6 +380,7 @@ class PaymentRepository(
             idempotencyKey = key,
             newBalanceCents = newBalance,
             occurredAtIso = now.format(DateTimeFormatter.ISO_OFFSET_DATE_TIME),
+            requestId = requestId,
         )
         val draft = OutboxDraft(
             aggregateType = "payment",

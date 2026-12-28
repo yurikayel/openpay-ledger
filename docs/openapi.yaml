@@ -7,6 +7,10 @@ info:
     Payments execute inside a single ACID transaction covering conditional balance debit,
     append-only double-entry journal postings (`SUM(DEBIT) == SUM(CREDIT)`), and outbox event insertion.
     Outbound webhooks are signed with HMAC-SHA256 in `X-OpenPay-Signature` (`sha256=<hex>`).
+    Every request supports correlation ID propagation via the `X-Request-Id` header
+    (validated against `^[A-Za-z0-9._-]{1,64}$`; missing, duplicated, or invalid values are replaced
+    with a generated UUID, echoed on responses, logged in structured access logs, and propagated
+    into `payment.completed` outbox event payloads).
 servers:
   - url: http://localhost:8080
     description: Local development server
@@ -190,6 +194,7 @@ paths:
         a `payment.completed` outbox event within the same database transaction.
       operationId: createPayment
       parameters:
+        - $ref: '#/components/parameters/RequestId'
         - name: Idempotency-Key
           in: header
           required: false
@@ -372,6 +377,27 @@ components:
         `[A-Za-z0-9._:@-]` and truncated to 64 characters).
       schema:
         type: string
+        maxLength: 64
+    RequestId:
+      name: X-Request-Id
+      in: header
+      required: false
+      description: |
+        Optional correlation ID matching `^[A-Za-z0-9._-]{1,64}$`. Echoed on the response header,
+        attached to structured access logs and MDC, and propagated into `payment.completed` outbox
+        payloads. Missing, duplicated, or invalid values are replaced with a server-generated UUID
+        to prevent log injection.
+      schema:
+        type: string
+        pattern: '^[A-Za-z0-9._-]{1,64}$'
+        maxLength: 64
+
+  headers:
+    RequestId:
+      description: Validated client correlation ID or server-generated UUID for the request.
+      schema:
+        type: string
+        pattern: '^[A-Za-z0-9._-]{1,64}$'
         maxLength: 64
 
   schemas:
