@@ -3,14 +3,17 @@ package com.openpay.ledger.backend.routes
 import com.openpay.ledger.backend.model.BlockAccountRequest
 import com.openpay.ledger.backend.model.HealthResponseDto
 import com.openpay.ledger.backend.model.PaymentRequestDto
+import com.openpay.ledger.backend.observability.LedgerMetrics
 import com.openpay.ledger.backend.repo.AccountRepository
 import com.openpay.ledger.backend.repo.AuditRepository
 import com.openpay.ledger.backend.repo.LedgerRepository
 import com.openpay.ledger.backend.repo.PaymentRepository
 import com.openpay.ledger.backend.repo.StatementRepository
+import io.ktor.http.ContentType
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.request.receive
 import io.ktor.server.response.respond
+import io.ktor.server.response.respondText
 import io.ktor.server.routing.Route
 import io.ktor.server.routing.get
 import io.ktor.server.routing.patch
@@ -21,8 +24,9 @@ import java.util.UUID
 private val accounts = AccountRepository()
 private val statements = StatementRepository()
 private val ledger = LedgerRepository()
-private val payments = PaymentRepository(ledger = ledger)
+private val defaultPayments = PaymentRepository(ledger = ledger)
 private val audit = AuditRepository()
+private val PROMETHEUS_CONTENT_TYPE = ContentType.parse("text/plain; version=0.0.4; charset=utf-8")
 
 fun checkDatabaseConnection(): Boolean = try {
     transaction {
@@ -75,7 +79,13 @@ fun Route.configureAccountRoutes() {
     }
 }
 
-fun Route.configurePaymentRoutes() {
+fun Route.configureMetricsRoutes(metrics: LedgerMetrics) {
+    get("/metrics") {
+        call.respondText(metrics.scrape(), contentType = PROMETHEUS_CONTENT_TYPE)
+    }
+}
+
+fun Route.configurePaymentRoutes(payments: PaymentRepository = defaultPayments) {
     post("/api/v1/payments") {
         val request = call.receive<PaymentRequestDto>()
         val key = call.request.headers["Idempotency-Key"]

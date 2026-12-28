@@ -1,11 +1,16 @@
 package com.openpay.ledger.backend
 
 import com.openpay.ledger.backend.db.DatabaseFactory
+import com.openpay.ledger.backend.model.OutboxEventStatus
+import com.openpay.ledger.backend.observability.LedgerMetrics
 import com.openpay.ledger.backend.repo.IdempotencyConflictException
+import com.openpay.ledger.backend.repo.LedgerRepository
 import com.openpay.ledger.backend.repo.OutboxRepository
+import com.openpay.ledger.backend.repo.PaymentRepository
 import com.openpay.ledger.backend.routes.checkDatabaseConnection
 import com.openpay.ledger.backend.routes.configureAccountRoutes
 import com.openpay.ledger.backend.routes.configureHealthRoutes
+import com.openpay.ledger.backend.routes.configureMetricsRoutes
 import com.openpay.ledger.backend.routes.configurePaymentRoutes
 import com.openpay.ledger.backend.webhook.KtorWebhookTransport
 import com.openpay.ledger.backend.webhook.OutboxWorker
@@ -19,6 +24,7 @@ import io.ktor.server.application.Application
 import io.ktor.server.application.ApplicationStopped
 import io.ktor.server.application.install
 import io.ktor.server.engine.embeddedServer
+import io.ktor.server.metrics.micrometer.MicrometerMetrics
 import io.ktor.server.netty.Netty
 import io.ktor.server.plugins.contentnegotiation.ContentNegotiation
 import io.ktor.server.plugins.cors.routing.CORS
@@ -45,7 +51,17 @@ fun main() {
 fun Application.module(
     outboxWorkerConfig: OutboxWorkerConfig = OutboxWorkerConfig.fromEnv(),
     dbHealthCheck: () -> Boolean = ::checkDatabaseConnection,
+    outboxRepository: OutboxRepository = OutboxRepository(),
+    metrics: LedgerMetrics = defaultLedgerMetrics(outboxRepository),
 ) {
+    val payments = PaymentRepository(
+        outbox = outboxRepository,
+        ledger = LedgerRepository(),
+        metrics = metrics,
+    )
+    install(MicrometerMetrics) {
+        registry = metrics.registry
+    }
     install(ContentNegotiation) {
         json(Json { ignoreUnknownKeys = true; isLenient = true })
     }
@@ -74,20 +90,30 @@ fun Application.module(
     }
     routing {
         configureHealthRoutes(dbHealthCheck = dbHealthCheck)
+        configureMetricsRoutes(metrics = metrics)
         configureAccountRoutes()
-        configurePaymentRoutes()
+        configurePaymentRoutes(payments = payments)
     }
-    wireOutboxWorker(outboxWorkerConfig)
+    wireOutboxWorker(outboxWorkerConfig, outboxRepository)
 }
 
-private fun Application.wireOutboxWorker(config: OutboxWorkerConfig) {
+private fun defaultLedgerMetrics(outbox: OutboxRepository): LedgerMetrics = LedgerMetrics(
+    outboxPendingProvider = {
+        outbox.countByStatus(listOf(OutboxEventStatus.PENDING, OutboxEventStatus.FAILED))
+    },
+    outboxDlqProvider = {
+        outbox.countByStatus(listOf(OutboxEventStatus.DEAD_LETTER))
+    },
+)
+
+private fun Application.wireOutboxWorker(config: OutboxWorkerConfig, outbox: OutboxRepository) {
     if (!config.enabled) {
         logger.info("OutboxWorker disabled (OUTBOX_WORKER_ENABLED != true)")
         return
     }
     val transport = KtorWebhookTransport.create(targetUrl = config.targetUrl)
     val dispatcher = WebhookDispatcher(
-        outbox = OutboxRepository(),
+        outbox = outbox,
         transport = transport,
         signingSecret = config.signingSecret,
         leaseSeconds = config.leaseSeconds,

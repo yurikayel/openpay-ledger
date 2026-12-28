@@ -59,8 +59,8 @@ flowchart LR
 - **Atomic Conditional Debit & Idempotency:** Conditional `UPDATE accounts SET balance = balance - ? WHERE id = ? AND status = 'ACTIVE' AND balance >= ?` prevents overdrafts and lost updates under concurrent contention. `Idempotency-Key` enforces payload consistency (`409 Conflict` on mismatch) and resolves `SQLState 23505` races cleanly.
 - **Transactional Outbox with `FOR UPDATE SKIP LOCKED`:** `OutboxRepository.fetchPending` and `claimPending` use PostgreSQL `FOR UPDATE SKIP LOCKED` with lease expiration (`OUTBOX_LEASE_SECONDS`) for safe multi-replica claiming, while falling back cleanly to Exposed DSL on H2 for zero-Docker local tests.
 - **Wired `WebhookDispatcher` & HMAC-SHA256:** `OutboxWorker` runs optionally in `Application.kt` when `OUTBOX_WORKER_ENABLED=true` (default `false`), delivering signed webhooks via `KtorWebhookTransport` (`X-OpenPay-Signature: sha256=<hex>`, constant-time verification via `MessageDigest.isEqual`), deterministic exponential backoff, DLQ transitions, and graceful shutdown on `ApplicationStopped`.
-- **Real Readiness Probe & OpenAPI Spec:** `GET /health` executes `SELECT 1` and returns `503` when the database is unavailable. REST contracts and error responses (`400`/`409`/`503`) are formally specified in [docs/openapi.yaml](./docs/openapi.yaml).
-- **Real PostgreSQL 16 in CI:** The `backend-postgres` GitHub Actions job executes the full backend test suite (including concurrent debit and double-entry invariant assertions) against a live `postgres:16` service container, while local runs default to in-memory H2.
+- **Real Readiness Probe, Observability & OpenAPI Spec:** `GET /health` executes `SELECT 1` and returns `503` when the database is unavailable. `GET /metrics` exposes Micrometer + Prometheus metrics (`openpay_payments_total`, `openpay_credits_total`, `openpay_outbox_pending`, `openpay_outbox_dlq`). REST contracts and error responses (`400`/`409`/`503`) are formally specified in [docs/openapi.yaml](./docs/openapi.yaml).
+- **Flyway Versioned Migrations & Real PostgreSQL 16 CI:** `DatabaseFactory` runs Flyway (`V1__baseline.sql`, `V2__double_entry.sql`) automatically on PostgreSQL startup while keeping zero-Docker H2 `SchemaUtils.create` for local tests. The `backend-postgres` GitHub Actions job validates the full backend suite (including Flyway history and append-only trigger immutability) against a live `postgres:16` service container.
 
 ## Stack
 
@@ -136,6 +136,7 @@ Full OpenAPI 3.0 specification: [docs/openapi.yaml](./docs/openapi.yaml)
 | Method | Path | Description |
 |--------|------|-------------|
 | GET | `/health` | Readiness/liveness probe (`SELECT 1`; returns `503` if DB is down) |
+| GET | `/metrics` | Prometheus scrape endpoint (Micrometer + OpenPay business metrics) |
 | GET | `/api/v1/accounts` | List accounts (including treasury & merchant clearing) |
 | GET | `/api/v1/accounts/{id}` | Account + cached balance |
 | GET | `/api/v1/accounts/{id}/statement` | Transaction list (newest first) |
@@ -162,6 +163,26 @@ A runnable script is provided at `loadtest/k6_ledger.js` targeting `POST /api/v1
 ```bash
 k6 run -e BASE_URL=http://localhost:8080 -e ACCOUNT_ID=<uuid> -e VUS=10 -e DURATION=30s loadtest/k6_ledger.js
 ```
+
+## Migrations & Observability
+
+### Flyway versioned migrations (PostgreSQL 16)
+
+SQL migrations live under `backend/src/main/resources/db/migration/` and run automatically on application startup when `DATABASE_URL` starts with `jdbc:postgresql:`:
+
+- `V1__baseline.sql` — `accounts`, `transactions`, `audit_events`, and `outbox_events` tables plus operational indexes.
+- `V2__double_entry.sql` — `journal_entries`, `ledger_lines`, system contra-account seeds (`treasury` and `merchant-clearing`), and `prevent_ledger_mutation()` triggers enforcing append-only immutability.
+
+Local H2 tests continue to use Exposed `SchemaUtils.create` so `./gradlew :backend:test` works with zero Docker setup. In CI, `backend-postgres` executes Flyway migrations against a real `postgres:16` container and verifies `flyway_schema_history` and trigger enforcement (`FlywayMigrationTest`).
+
+### Prometheus metrics (`GET /metrics`)
+
+The backend installs Ktor `MicrometerMetrics` backed by `PrometheusMeterRegistry` and exposes `GET /metrics` (`text/plain; version=0.0.4; charset=utf-8`) with standard JVM/HTTP meters plus business metrics:
+
+- `openpay_payments_total{outcome="accepted|idempotent|insufficient_funds|conflict|invalid"}` — payment attempts by outcome.
+- `openpay_credits_total` — accepted account credit operations.
+- `openpay_outbox_pending` — live count of `PENDING` and retryable `FAILED` outbox rows.
+- `openpay_outbox_dlq` — live count of `DEAD_LETTER` outbox rows.
 
 ## Docs
 
