@@ -1,46 +1,156 @@
 # Architecture
 
-## Layers (shared KMP)
+OpenPay Ledger is a monorepo combining a **Ktor/JVM double-entry ledger backend** backed by **PostgreSQL 16**, **Kotlin Multiplatform (KMP) Compose** clients, and an **Angular** admin backoffice.
 
+## System Overview
+
+```mermaid
+flowchart LR
+  subgraph clients [Clients]
+    Android["androidApp (Compose + Room)"]
+    Desktop["desktopApp (Compose + Room)"]
+    Web["webApp (Wasm, remote-only)"]
+    Admin["admin (Angular, in-memory X-Admin-Api-Key)"]
+  end
+
+  subgraph shared ["shared/ (KMP)"]
+    UI["presentation/ (Compose UI, ViewModels)"]
+    Domain["domain/ (Models, Repository Interfaces)"]
+    Data["data/ (Room DAOs, Ktor Client, OfflinePaymentQueue*)"]
+    DI["di/ (kotlin-inject)"]
+  end
+
+  subgraph backend ["backend/ (Ktor JVM + Exposed)"]
+    Pipeline["CallId (X-Request-Id) + CallLogging + MicrometerMetrics + CORS + StatusPages"]
+    Auth["AdminAuth (fail-closed SHA-256 constant-time)"]
+    Routes["Routes: /health, /metrics, /api/v1/*"]
+    PayRepo["PaymentRepository (atomic conditional UPDATE + Idempotency-Key)"]
+    LedgerRepo["LedgerRepository (append-only double-entry + reconcile)"]
+    OutboxRepo["OutboxRepository (FOR UPDATE SKIP LOCKED + lease)"]
+    Worker["OutboxWorker + WebhookDispatcher + HmacSigner"]
+    Metrics["LedgerMetrics (Prometheus registry)"]
+  end
+
+  subgraph db ["PostgreSQL 16 (Flyway V1/V2)"]
+    Core["accounts, transactions, audit_events"]
+    Ledger["journal_entries, ledger_lines (prevent_ledger_mutation trigger)"]
+    Outbox["outbox_events"]
+  end
+
+  WH["Webhook Receiver (X-OpenPay-Signature)"]
+  Prom["Prometheus Scraper"]
+
+  Android --> shared
+  Desktop --> shared
+  Web --> shared
+  UI --> Domain
+  Data --> Domain
+  DI -.-> shared
+
+  Data -->|"HTTP + Idempotency-Key + X-Request-Id"| Pipeline
+  Admin -->|"HTTP + X-Admin-Api-Key + X-Admin-Actor"| Pipeline
+  Pipeline --> Routes
+  Routes --> Auth
+  Routes --> PayRepo
+  Routes --> LedgerRepo
+  Routes --> OutboxRepo
+  Routes --> Metrics
+  Prom -->|"GET /metrics"| Routes
+
+  PayRepo --> Core
+  PayRepo --> Ledger
+  PayRepo --> Outbox
+  LedgerRepo --> Ledger
+  LedgerRepo --> Core
+  OutboxRepo --> Outbox
+  Worker --> OutboxRepo
+  Worker -->|"POST + HMAC-SHA256"| WH
 ```
+
+\* `OfflinePaymentQueue` (`shared/src/commonMain`) is implemented and tested via `commonTest` as a standalone store-and-forward component and is not yet wired into `PaymentRepositoryImpl`.
+
+## KMP Shared Layers (`shared/`)
+
+```text
 presentation/   Compose screens, ViewModels, UiState
-domain/         Models, repository interfaces, use cases
-data/           Room DAOs, Ktor API, repository implementations
+domain/         Pure Kotlin models and repository interfaces
+data/           Room DAOs, Ktor Client API, repositories, OfflinePaymentQueue
 di/             kotlin-inject components (expect/actual engines)
 ```
 
-**Dependency rule:** presentation → domain ← data. Domain has zero Android/Compose imports.
-
-## Data flow
-
-1. UI collects intent → ViewModel
-2. Use case orchestrates repository
-3. Repository reads Room `Flow` (SSOT) and refreshes from Ktor in background
-4. On payment, optimistic UI optional; server is source of truth for balance
-
-## Backend
-
-- **Ktor** with `ContentNegotiation` (JSON), `StatusPages`, CORS for admin
-- **Exposed** DSL maps to PostgreSQL tables in `init.sql`
-- **Idempotency:** `Idempotency-Key` header stored on `transactions`; replays return same response
-- **Audit:** mutating admin actions append `audit_events`
-
-## Admin (Angular)
-
-- Standalone components, `HttpClient`, simple table views
-- Account list, block/unblock, audit log viewer
-- Environment files point to `http://localhost:8080`
-
-## Targets
+**Dependency rule:** `presentation -> domain <- data`. `domain` has zero Android/Compose imports.
 
 | Target | Room | Notes |
-|--------|------|-------|
-| Android | Yes | Primary; WorkManager sync (stretch) |
-| Desktop JVM | Yes | Same schema as Android |
-| Wasm Web | No (MVP) | Remote-only; Room when KMP web support matures |
+| --- | --- | --- |
+| Android (`androidApp/`) | Yes | Primary mobile client (`http://10.0.2.2:8080` in emulator) |
+| Desktop JVM (`desktopApp/`) | Yes | Same Room schema as Android |
+| Wasm Web (`webApp/`) | No (MVP) | Remote-only client |
 
-## Security (current scope)
+## Backend Design (`backend/`)
 
-- No real PCI data; demo credentials only
-- CORS restricted to localhost in dev
-- Stretch: JWT for admin, certificate pinning on mobile
+### Request Pipeline & Observability
+
+- **Correlation ID (`RequestId` in `RequestContext.kt`):** Ktor `CallId` validates incoming `X-Request-Id` against `^[A-Za-z0-9._-]{1,64}$`. Missing, duplicate, oversized, or malformed values are replaced with a generated UUID, echoed on the response header, attached to MDC (`requestId`), and propagated into `payment.completed` outbox event payloads.
+- **Structured Access Logs:** Ktor `CallLogging` emits `requestId=<id> method=<method> path=<path> status=<status> durationMs=<ms>` with control characters sanitized and without query strings, auth headers, or request/response bodies.
+- **Health Probe (`GET /health`):** Executes `SELECT 1` and returns `200` (`{"status":"ok","database":"up"}`) or `503` (`{"status":"degraded","database":"down"}`).
+- **Metrics (`GET /metrics`):** Ktor `MicrometerMetrics` backed by `PrometheusMeterRegistry` exposes JVM/HTTP metrics plus OpenPay business metrics (`LedgerMetrics`):
+  - `openpay_payments_total{outcome="accepted|idempotent|insufficient_funds|conflict|invalid"}`
+  - `openpay_credits_total`
+  - `openpay_outbox_pending`
+  - `openpay_outbox_dlq`
+  - `openpay_outbox_replayed_total`
+
+### Security (`AdminAuth.kt`)
+
+- Protected routes: `PATCH /api/v1/accounts/{id}/status`, `GET /api/v1/admin/reconcile`, and `POST /api/v1/admin/outbox/{id}/replay`.
+- **Fail-closed default:** If `OPENPAY_ADMIN_API_KEY` is unset, admin requests return `503 Service Unavailable` unless `OPENPAY_ALLOW_INSECURE_ADMIN=true` is explicitly enabled for local development.
+- **Constant-time verification:** Provided `X-Admin-Api-Key` headers are compared via SHA-256 digests and `MessageDigest.isEqual` (`401` when missing/blank, `403` when invalid).
+- **Audit actor attribution:** Optional `X-Admin-Actor` is sanitized to `[A-Za-z0-9._:@-]` and capped at 64 characters before recording in `audit_events`.
+- **CORS:** Restricted to `localhost` and `127.0.0.1` development ports; exposes `X-Request-Id` and allows `Idempotency-Key`, `X-Admin-Api-Key`, `X-Admin-Actor`, and `X-Request-Id`.
+
+### Transactional Payment & Double-Entry Ledger
+
+- **Atomic conditional debit (`PaymentRepository.debitAccount`):** Executes `UPDATE accounts SET balance = balance - ? WHERE id = ? AND status = 'ACTIVE' AND balance >= ?`, preventing overdrafts, lost updates, and debits against blocked accounts under contention.
+- **Idempotency:** Non-blank `Idempotency-Key` header takes precedence over body `idempotencyKey`. Replays must match `(accountId, amountCents, type)` or fail with `409 Conflict` (`IdempotencyConflictException`); concurrent unique-key (`23505`) races roll back and return the winning transaction.
+- **Single ACID transaction:** `PaymentRepository.pay` commits the balance debit, `transactions` row, `merchant-clearing` balance increment (`00000000-0000-0000-0000-000000000002`), balanced `journal_entries`/`ledger_lines`, and `outbox_events` (`payment.completed`) atomically.
+- **Append-only bookkeeping (`LedgerRepository`):** Enforces `lines.size >= 2`, `amount_cents > 0`, and `SUM(DEBIT) == SUM(CREDIT)` (`UnbalancedJournalException`). `credit` posts `DEBIT treasury` (`00000000-0000-0000-0000-000000000001`) / `CREDIT account`; treasury's net issued position lives authoritatively in `ledger_lines`.
+- **PostgreSQL immutability trigger:** `V2__double_entry.sql` defines `prevent_ledger_mutation()` and attaches `BEFORE UPDATE OR DELETE` triggers (`trg_journal_entries_immutable`, `trg_ledger_lines_immutable`) to `journal_entries` and `ledger_lines`.
+
+### Transactional Outbox & Webhook Delivery
+
+- **Multi-worker claiming (`OutboxRepository.claimPending`):** Uses PostgreSQL `FOR UPDATE SKIP LOCKED` and advances `next_attempt_at` by `OUTBOX_LEASE_SECONDS` (default `30`) to prevent duplicate dispatch across replicas; falls back to Exposed DSL on H2 for zero-Docker local tests.
+- **Signing & transport (`HmacSigner`, `KtorWebhookTransport`):** Signs raw JSON payloads with HMAC-SHA256 (`X-OpenPay-Signature: sha256=<hex>`) and attaches `X-OpenPay-Event-Id` and `X-OpenPay-Event-Type`. Verification uses constant-time `MessageDigest.isEqual`.
+- **Backoff & DLQ (`RetryPolicy`, `WebhookDispatcher`):** Applies deterministic exponential backoff (`min(maxDelayMs, baseDelayMs * 2^(attempt - 1))`) and transitions exhausted rows to `DEAD_LETTER`.
+- **Worker lifecycle (`OutboxWorker`):** Optional background coroutine wired in `Application.kt` when `OUTBOX_WORKER_ENABLED=true` (default `false`); stopped cleanly on `ApplicationStopped`.
+
+### Database Migrations (`DatabaseFactory.kt`)
+
+- On PostgreSQL (`DATABASE_URL` starting with `jdbc:postgresql:`), Flyway runs automatically at startup:
+  - `V1__baseline.sql` — `accounts`, `transactions`, `audit_events`, `outbox_events`, and operational indexes.
+  - `V2__double_entry.sql` — `journal_entries`, `ledger_lines`, `prevent_ledger_mutation()` triggers, and system contra-account seeds (`treasury` and `merchant-clearing`).
+- H2 tests use Exposed `SchemaUtils.create` so `./gradlew :backend:test` runs with zero Docker setup. `backend/src/main/resources/db/init.sql` also exists as a combined schema + demo seed script.
+
+## Admin Backoffice (`admin/`)
+
+- Standalone Angular components communicating over `HttpClient` with REST endpoints (`/api/v1/accounts`, `/api/v1/accounts/{id}/status`, `/api/v1/audit`, `/api/v1/admin/reconcile`, `/api/v1/admin/outbox/{id}/replay`).
+- `AdminApiKeyStore` (`admin/src/app/admin-client.ts`) holds `X-Admin-Api-Key` strictly **in memory** for the current tab session and never writes it to `localStorage`, `sessionStorage`, or cookies.
+
+## REST Endpoints Summary
+
+Formal contract: [openapi.yaml](./openapi.yaml) (verified against `Routes.kt` by `scripts/check_contracts.py` in CI).
+
+| Method | Path | Auth | Purpose |
+| --- | --- | --- | --- |
+| `GET` | `/health` | Public | DB readiness probe (`200` / `503`) |
+| `GET` | `/metrics` | Public* | Prometheus text exposition metrics |
+| `GET` | `/api/v1/accounts` | Public | List accounts (incl. system contra-accounts) |
+| `GET` | `/api/v1/accounts/{id}` | Public | Account details and cached balance |
+| `GET` | `/api/v1/accounts/{id}/statement` | Public | Account transactions (newest first) |
+| `GET` | `/api/v1/accounts/{id}/journal` | Public | Double-entry journal entries and totals |
+| `POST` | `/api/v1/payments` | Public | Atomic idempotent debit (`Idempotency-Key`, `X-Request-Id`) |
+| `GET` | `/api/v1/audit` | Public | Audit trail (newest first) |
+| `PATCH` | `/api/v1/accounts/{id}/status` | `X-Admin-Api-Key` | Block/unblock account (audited) |
+| `GET` | `/api/v1/admin/reconcile` | `X-Admin-Api-Key` | Reconcile cached balances vs. `ledger_lines` |
+| `POST` | `/api/v1/admin/outbox/{id}/replay` | `X-Admin-Api-Key` | Requeue `DEAD_LETTER` event to `PENDING` (audited) |
+
+\* Restrict `/metrics` at the ingress/network layer in production deployments.
