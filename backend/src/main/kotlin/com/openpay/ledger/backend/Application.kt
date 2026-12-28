@@ -62,6 +62,7 @@ fun Application.module(
     install(MicrometerMetrics) {
         registry = metrics.registry
     }
+    metrics.ensureRegistered()
     install(ContentNegotiation) {
         json(Json { ignoreUnknownKeys = true; isLenient = true })
     }
