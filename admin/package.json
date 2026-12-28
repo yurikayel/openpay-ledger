@@ -3,7 +3,9 @@
   "version": "1.0.0",
   "scripts": {
     "start": "ng serve",
-    "build": "ng build"
+    "build": "ng build",
+    "typecheck": "tsc -p tsconfig.app.json --noEmit",
+    "test": "tsc -p tsconfig.spec.json && node --test test/admin-client.test.mjs"
   },
   "private": true,
   "dependencies": {

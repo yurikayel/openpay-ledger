@@ -1,0 +1,48 @@
+export interface Account {
+  id: string;
+  ownerName: string;
+  email: string;
+  balanceCents: number;
+  currency: string;
+  status: string;
+}
+
+export interface AuditEvent {
+  id: string;
+  actor: string;
+  action: string;
+  entityType: string;
+  entityId: string | null;
+  createdAtIso: string;
+}
+
+export interface AccountDiscrepancy {
+  accountId: string;
+  cachedBalanceCents: number;
+  ledgerBalanceCents: number;
+  deltaCents: number;
+}
+
+export interface ReconciliationReport {
+  balanced: boolean;
+  checkedAccounts: number;
+  discrepancies: AccountDiscrepancy[];
+  totalDebitCents: number;
+  totalCreditCents: number;
+}
+
+export type OutboxEventStatus = 'PENDING' | 'SENT' | 'FAILED' | 'DEAD_LETTER';
+
+export interface OutboxEvent {
+  id: string;
+  aggregateType: string;
+  aggregateId: string;
+  eventType: string;
+  payload: string;
+  status: OutboxEventStatus;
+  attempts: number;
+  maxAttempts: number;
+  nextAttemptAtIso: string;
+  lastError: string | null;
+  createdAtIso: string;
+}
