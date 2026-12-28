@@ -81,6 +81,7 @@ data class PaymentCompletedPayload(
     val idempotencyKey: String,
     val newBalanceCents: Long,
     val occurredAtIso: String,
+    val requestId: String? = null,
 )
 
 @Serializable

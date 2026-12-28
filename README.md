@@ -158,6 +158,9 @@ Administrative routes (`GET /api/v1/admin/reconcile`, `POST /api/v1/admin/outbox
 - **Audit actor attribution:** Mutating admin operations record `admin:api-key` (or `admin:api-key:<sanitized>` when an optional `X-Admin-Actor` header is supplied, stripped to `[A-Za-z0-9._:@-]` and capped at 64 characters). In insecure dev mode, `admin:insecure-dev` is recorded.
 - **Docker Compose dev default:** `docker-compose.yml` sets `OPENPAY_ADMIN_API_KEY=dev-only-change-me` (explicit non-secret example) and `OPENPAY_ALLOW_INSECURE_ADMIN=false`. Override `OPENPAY_ADMIN_API_KEY` in any shared or deployed environment.
 - **Operational routes:** `/health`, `/metrics`, and read-only wallet endpoints remain accessible without the admin key in this demo configuration; restrict `/metrics` at the ingress/network layer in production.
+- **Correlation ID & structured logs:** Every HTTP request validates `X-Request-Id` against `^[A-Za-z0-9._-]{1,64}$` (replacing missing, duplicated, or malformed values with a generated UUID to prevent log injection), echoes it on the response, records structured access logs (`requestId`, `method`, `path`, `status`, `durationMs`) without sensitive headers or payloads, and propagates `requestId` into `payment.completed` outbox event payloads.
+
+See [SECURITY.md](./SECURITY.md) for the full security policy and vulnerability reporting process.
 
 ## Architectural Decisions & Trade-offs
 
@@ -211,6 +214,7 @@ The backend installs Ktor `MicrometerMetrics` backed by `PrometheusMeterRegistry
 
 ## Docs
 
+- [Security Policy](./SECURITY.md)
 - [OpenAPI 3.0 Spec](./docs/openapi.yaml)
 - [Architecture](./docs/architecture.md)
 - [ADR 001 — Offline-first statement](./docs/adr/001-offline-first-statement.md)
