@@ -9,6 +9,7 @@ import com.openpay.ledger.backend.repo.OutboxRepository
 import com.openpay.ledger.backend.repo.PaymentRepository
 import com.openpay.ledger.backend.routes.checkDatabaseConnection
 import com.openpay.ledger.backend.routes.configureAccountRoutes
+import com.openpay.ledger.backend.routes.configureAdminRoutes
 import com.openpay.ledger.backend.routes.configureHealthRoutes
 import com.openpay.ledger.backend.routes.configureMetricsRoutes
 import com.openpay.ledger.backend.routes.configurePaymentRoutes
@@ -54,9 +55,10 @@ fun Application.module(
     outboxRepository: OutboxRepository = OutboxRepository(),
     metrics: LedgerMetrics = defaultLedgerMetrics(outboxRepository),
 ) {
+    val ledger = LedgerRepository()
     val payments = PaymentRepository(
         outbox = outboxRepository,
-        ledger = LedgerRepository(),
+        ledger = ledger,
         metrics = metrics,
     )
     install(MicrometerMetrics) {
@@ -94,6 +96,7 @@ fun Application.module(
         configureMetricsRoutes(metrics = metrics)
         configureAccountRoutes()
         configurePaymentRoutes(payments = payments)
+        configureAdminRoutes(ledger = ledger, outbox = outboxRepository, metrics = metrics)
     }
     wireOutboxWorker(outboxWorkerConfig, outboxRepository)
 }
