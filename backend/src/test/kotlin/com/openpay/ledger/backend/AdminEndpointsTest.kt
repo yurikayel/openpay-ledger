@@ -15,8 +15,11 @@ import com.openpay.ledger.backend.repo.LedgerRepository
 import com.openpay.ledger.backend.repo.OutboxDraft
 import com.openpay.ledger.backend.repo.OutboxRepository
 import com.openpay.ledger.backend.repo.PaymentRepository
+import com.openpay.ledger.backend.security.AdminAuth
+import com.openpay.ledger.backend.security.AdminAuthConfig
 import com.openpay.ledger.backend.webhook.OutboxWorkerConfig
 import io.ktor.client.request.get
+import io.ktor.client.request.header
 import io.ktor.client.request.post
 import io.ktor.client.statement.bodyAsText
 import io.ktor.http.HttpStatusCode
@@ -39,6 +42,8 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class AdminEndpointsTest {
+    private val adminKey = "test-admin-key-not-secret"
+    private val adminConfig = AdminAuthConfig(apiKey = adminKey)
     private val json = Json { ignoreUnknownKeys = true }
     private val outbox = OutboxRepository()
     private val ledger = LedgerRepository()
@@ -82,10 +87,13 @@ class AdminEndpointsTest {
                 outboxWorkerConfig = OutboxWorkerConfig(enabled = false),
                 outboxRepository = outbox,
                 metrics = LedgerMetrics(),
+                adminAuthConfig = adminConfig,
             )
         }
 
-        val resp = client.get("/api/v1/admin/reconcile")
+        val resp = client.get("/api/v1/admin/reconcile") {
+            header(AdminAuth.HEADER_ADMIN_API_KEY, adminKey)
+        }
         assertEquals(HttpStatusCode.OK, resp.status)
         val report = json.decodeFromString(ReconciliationReportDto.serializer(), resp.bodyAsText())
         assertTrue(report.balanced, "Expected balanced report, got: $report")
@@ -106,10 +114,16 @@ class AdminEndpointsTest {
         }
 
         application {
-            module(outboxWorkerConfig = OutboxWorkerConfig(enabled = false), outboxRepository = outbox)
+            module(
+                outboxWorkerConfig = OutboxWorkerConfig(enabled = false),
+                outboxRepository = outbox,
+                adminAuthConfig = adminConfig,
+            )
         }
 
-        val resp = client.get("/api/v1/admin/reconcile")
+        val resp = client.get("/api/v1/admin/reconcile") {
+            header(AdminAuth.HEADER_ADMIN_API_KEY, adminKey)
+        }
         assertEquals(HttpStatusCode.OK, resp.status)
         val report = json.decodeFromString(ReconciliationReportDto.serializer(), resp.bodyAsText())
         assertFalse(report.balanced)
@@ -131,10 +145,18 @@ class AdminEndpointsTest {
         )
 
         application {
-            module(outboxWorkerConfig = OutboxWorkerConfig(enabled = false), outboxRepository = outbox, metrics = metrics)
+            module(
+                outboxWorkerConfig = OutboxWorkerConfig(enabled = false),
+                outboxRepository = outbox,
+                metrics = metrics,
+                adminAuthConfig = adminConfig,
+            )
         }
 
-        val resp = client.post("/api/v1/admin/outbox/$dlqId/replay")
+        val resp = client.post("/api/v1/admin/outbox/$dlqId/replay") {
+            header(AdminAuth.HEADER_ADMIN_API_KEY, adminKey)
+            header(AdminAuth.HEADER_ADMIN_ACTOR, "ops-lead")
+        }
         assertEquals(HttpStatusCode.OK, resp.status)
         val dto = json.decodeFromString(OutboxEventDto.serializer(), resp.bodyAsText())
         assertEquals(dlqId.toString(), dto.id)
@@ -143,12 +165,12 @@ class AdminEndpointsTest {
         assertNull(dto.lastError)
         assertEquals(1, outbox.fetchPending(limit = 10).count { it.id == dlqId.toString() })
 
-        val auditActions = transaction {
+        val auditRows = transaction {
             AuditEventsTable.selectAll()
                 .where { AuditEventsTable.entityId eq dlqId }
-                .map { it[AuditEventsTable.action] to it[AuditEventsTable.entityType] }
+                .map { Triple(it[AuditEventsTable.actor], it[AuditEventsTable.action], it[AuditEventsTable.entityType]) }
         }
-        assertEquals(listOf("OUTBOX_REPLAY" to "outbox_event"), auditActions)
+        assertEquals(listOf(Triple("admin:api-key:ops-lead", "OUTBOX_REPLAY", "outbox_event")), auditRows)
 
         val metricsBody = client.get("/metrics").bodyAsText()
         assertMetricValue(metricsBody, "openpay_outbox_replayed_total", "1.0")
@@ -163,19 +185,31 @@ class AdminEndpointsTest {
         outbox.markSent(sentId)
 
         application {
-            module(outboxWorkerConfig = OutboxWorkerConfig(enabled = false), outboxRepository = outbox)
+            module(
+                outboxWorkerConfig = OutboxWorkerConfig(enabled = false),
+                outboxRepository = outbox,
+                adminAuthConfig = adminConfig,
+            )
         }
 
-        val missingResp = client.post("/api/v1/admin/outbox/${UUID.randomUUID()}/replay")
+        val missingResp = client.post("/api/v1/admin/outbox/${UUID.randomUUID()}/replay") {
+            header(AdminAuth.HEADER_ADMIN_API_KEY, adminKey)
+        }
         assertEquals(HttpStatusCode.NotFound, missingResp.status)
 
-        val pendingResp = client.post("/api/v1/admin/outbox/$pendingId/replay")
+        val pendingResp = client.post("/api/v1/admin/outbox/$pendingId/replay") {
+            header(AdminAuth.HEADER_ADMIN_API_KEY, adminKey)
+        }
         assertEquals(HttpStatusCode.Conflict, pendingResp.status)
 
-        val sentResp = client.post("/api/v1/admin/outbox/$sentId/replay")
+        val sentResp = client.post("/api/v1/admin/outbox/$sentId/replay") {
+            header(AdminAuth.HEADER_ADMIN_API_KEY, adminKey)
+        }
         assertEquals(HttpStatusCode.Conflict, sentResp.status)
 
-        val invalidResp = client.post("/api/v1/admin/outbox/not-a-uuid/replay")
+        val invalidResp = client.post("/api/v1/admin/outbox/not-a-uuid/replay") {
+            header(AdminAuth.HEADER_ADMIN_API_KEY, adminKey)
+        }
         assertEquals(HttpStatusCode.BadRequest, invalidResp.status)
 
         assertEquals(0L, transaction { AuditEventsTable.selectAll().count() })

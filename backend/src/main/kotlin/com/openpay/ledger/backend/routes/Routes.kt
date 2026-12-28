@@ -12,6 +12,8 @@ import com.openpay.ledger.backend.repo.OutboxRepository
 import com.openpay.ledger.backend.repo.PaymentRepository
 import com.openpay.ledger.backend.repo.ReplayOutcome
 import com.openpay.ledger.backend.repo.StatementRepository
+import com.openpay.ledger.backend.security.AdminAuthConfig
+import com.openpay.ledger.backend.security.authorizeAdmin
 import io.ktor.http.ContentType
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.request.receive
@@ -50,7 +52,7 @@ fun Route.configureHealthRoutes(dbHealthCheck: () -> Boolean = ::checkDatabaseCo
     }
 }
 
-fun Route.configureAccountRoutes() {
+fun Route.configureAccountRoutes(adminAuthConfig: AdminAuthConfig = AdminAuthConfig()) {
     get("/api/v1/accounts") {
         call.respond(accounts.list())
     }
@@ -71,9 +73,10 @@ fun Route.configureAccountRoutes() {
         call.respond(journal)
     }
     patch("/api/v1/accounts/{id}/status") {
+        val actor = call.authorizeAdmin(adminAuthConfig) ?: return@patch
         val id = call.parameters["id"] ?: return@patch call.respond(HttpStatusCode.BadRequest)
         val body = call.receive<BlockAccountRequest>()
-        val updated = accounts.setBlocked(UUID.fromString(id), body.blocked, actor = "admin")
+        val updated = accounts.setBlocked(UUID.fromString(id), body.blocked, actor = actor)
         if (!updated) return@patch call.respond(HttpStatusCode.NotFound, mapOf("error" to "Account not found"))
         call.respond(HttpStatusCode.NoContent)
     }
@@ -100,14 +103,17 @@ fun Route.configureAdminRoutes(
     ledger: LedgerRepository,
     outbox: OutboxRepository,
     metrics: LedgerMetrics,
+    adminAuthConfig: AdminAuthConfig = AdminAuthConfig(),
 ) {
     get("/api/v1/admin/reconcile") {
+        call.authorizeAdmin(adminAuthConfig) ?: return@get
         call.respond(HttpStatusCode.OK, ledger.reconcile())
     }
     post("/api/v1/admin/outbox/{id}/replay") {
+        val actor = call.authorizeAdmin(adminAuthConfig) ?: return@post
         val id = call.parameters["id"]
             ?: return@post call.respond(HttpStatusCode.BadRequest, ApiError("Missing outbox event id"))
-        when (val result = outbox.replayDeadLetter(UUID.fromString(id), actor = "admin")) {
+        when (val result = outbox.replayDeadLetter(UUID.fromString(id), actor = actor)) {
             is ReplayOutcome.Replayed -> {
                 metrics.recordOutboxReplay()
                 call.respond(HttpStatusCode.OK, result.event)

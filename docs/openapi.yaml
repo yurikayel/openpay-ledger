@@ -135,8 +135,11 @@ paths:
     patch:
       summary: Block or unblock an account (writes an audit event)
       operationId: updateAccountStatus
+      security:
+        - ApiKeyAuth: []
       parameters:
         - $ref: '#/components/parameters/AccountId'
+        - $ref: '#/components/parameters/AdminActor'
       requestBody:
         required: true
         content:
@@ -152,8 +155,26 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ApiError'
+        '401':
+          description: Missing or blank X-Admin-Api-Key header
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '403':
+          description: Invalid X-Admin-Api-Key header
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
         '404':
           description: Account not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '503':
+          description: Admin authentication is not configured (fail-closed)
           content:
             application/json:
               schema:
@@ -233,6 +254,8 @@ paths:
         contra-account is pinned at `0` by `CHECK (balance >= 0)` and verified via the global
         double-entry invariant (`totalDebitCents == totalCreditCents`).
       operationId: reconcileLedger
+      security:
+        - ApiKeyAuth: []
       responses:
         '200':
           description: Reconciliation report
@@ -240,6 +263,24 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ReconciliationReportDto'
+        '401':
+          description: Missing or blank X-Admin-Api-Key header
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '403':
+          description: Invalid X-Admin-Api-Key header
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '503':
+          description: Admin authentication is not configured (fail-closed)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
 
   /api/v1/admin/outbox/{id}/replay:
     post:
@@ -249,6 +290,8 @@ paths:
         `next_attempt_at = now`, `last_error = null`), inserts an `OUTBOX_REPLAY` audit event,
         and increments `openpay_outbox_replayed_total`.
       operationId: replayOutboxEvent
+      security:
+        - ApiKeyAuth: []
       parameters:
         - name: id
           in: path
@@ -256,6 +299,7 @@ paths:
           schema:
             type: string
             format: uuid
+        - $ref: '#/components/parameters/AdminActor'
       responses:
         '200':
           description: Event requeued to PENDING
@@ -265,6 +309,18 @@ paths:
                 $ref: '#/components/schemas/OutboxEventDto'
         '400':
           description: Invalid event ID format
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '401':
+          description: Missing or blank X-Admin-Api-Key header
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '403':
+          description: Invalid X-Admin-Api-Key header
           content:
             application/json:
               schema:
@@ -281,8 +337,24 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ApiError'
+        '503':
+          description: Admin authentication is not configured (fail-closed)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
 
 components:
+  securitySchemes:
+    ApiKeyAuth:
+      type: apiKey
+      in: header
+      name: X-Admin-Api-Key
+      description: |
+        Admin API key configured via `OPENPAY_ADMIN_API_KEY`. Compared in constant time using
+        SHA-256 + `MessageDigest.isEqual`. When unset, admin endpoints fail closed with `503`
+        unless `OPENPAY_ALLOW_INSECURE_ADMIN=true` is explicitly enabled for local development.
+
   parameters:
     AccountId:
       name: id
@@ -291,6 +363,16 @@ components:
       schema:
         type: string
         format: uuid
+    AdminActor:
+      name: X-Admin-Actor
+      in: header
+      required: false
+      description: |
+        Optional operator identifier recorded in `audit_events.actor` (sanitized to
+        `[A-Za-z0-9._:@-]` and truncated to 64 characters).
+      schema:
+        type: string
+        maxLength: 64
 
   schemas:
     HealthResponseDto:
