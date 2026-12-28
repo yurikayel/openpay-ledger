@@ -55,8 +55,8 @@ data class OfflineQueueSnapshot(
  * Preserves FIFO order, deduplicates by idempotencyKey, applies deterministic exponential backoff,
  * and transitions exhausted items to DEAD_LETTER.
  *
- * Wiring status: currently a standalone reusable component exercised via `commonTest` and not yet
- * wired into `PaymentRepositoryImpl`.
+ * Wiring status: wired into `PaymentRepositoryImpl` with snapshot persistence via `LocalStore`
+ * (Room on Android/Desktop, in-memory fallback on Wasm).
  */
 class OfflinePaymentQueue(
     private val retryPolicy: OfflineRetryPolicy = OfflineRetryPolicy(),

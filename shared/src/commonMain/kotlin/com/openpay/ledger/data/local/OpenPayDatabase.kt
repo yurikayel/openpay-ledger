@@ -48,12 +48,28 @@ interface TransactionDao {
     suspend fun upsertAll(entities: List<TransactionEntity>)
 }
 
+@Entity(tableName = "offline_queue_snapshots")
+data class OfflineQueueSnapshotEntity(
+    @PrimaryKey val id: String,
+    val payloadJson: String,
+)
+
+@Dao
+interface OfflineQueueDao {
+    @Query("SELECT payloadJson FROM offline_queue_snapshots WHERE id = :id LIMIT 1")
+    suspend fun load(id: String): String?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(entity: OfflineQueueSnapshotEntity)
+}
+
 @Database(
-    entities = [AccountEntity::class, TransactionEntity::class],
-    version = 1,
+    entities = [AccountEntity::class, TransactionEntity::class, OfflineQueueSnapshotEntity::class],
+    version = 2,
     exportSchema = false,
 )
 abstract class OpenPayDatabase : RoomDatabase() {
     abstract fun accountDao(): AccountDao
     abstract fun transactionDao(): TransactionDao
+    abstract fun offlineQueueDao(): OfflineQueueDao
 }

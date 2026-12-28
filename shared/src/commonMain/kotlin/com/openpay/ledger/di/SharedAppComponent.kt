@@ -5,6 +5,7 @@ import com.openpay.ledger.data.PaymentRepositoryImpl
 import com.openpay.ledger.data.StatementRepositoryImpl
 import com.openpay.ledger.data.local.LocalStore
 import com.openpay.ledger.data.local.createLocalStore
+import com.openpay.ledger.data.offline.OfflinePaymentQueue
 import com.openpay.ledger.data.remote.OpenPayApi
 import com.openpay.ledger.domain.repository.AccountRepository
 import com.openpay.ledger.domain.repository.PaymentRepository
@@ -40,6 +41,10 @@ abstract class SharedAppComponent {
     @Provides
     @AppScope
     fun provideLocalStore(): LocalStore = createLocalStore()
+
+    @Provides
+    @AppScope
+    fun provideOfflinePaymentQueue(): OfflinePaymentQueue = OfflinePaymentQueue()
 
     @Provides
     @AppScope
