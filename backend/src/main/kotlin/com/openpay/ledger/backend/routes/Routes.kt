@@ -75,14 +75,30 @@ fun Route.configureAccountRoutes(adminAuthConfig: AdminAuthConfig = AdminAuthCon
         call.respond(account)
     }
     get("/api/v1/accounts/{id}/statement") {
-        val id = call.parameters["id"] ?: return@get call.respond(HttpStatusCode.BadRequest)
-        call.respond(statements.list(UUID.fromString(id)))
+        val accountId = parseUuidOrNull(call.parameters["id"])
+            ?: return@get call.respond(HttpStatusCode.BadRequest, ApiError("Invalid account id"))
+        val limit = parseLimitParam(
+            values = call.request.queryParameters.getAll("limit"),
+            defaultLimit = StatementRepository.DEFAULT_LIST_LIMIT,
+            maxLimit = StatementRepository.MAX_LIST_LIMIT,
+        )
+        val offset = parseOffsetParam(call.request.queryParameters.getAll("offset"))
+        val items = statements.list(accountId, limit = limit, offset = offset)
+            ?: return@get call.respond(HttpStatusCode.NotFound, ApiError("Account not found"))
+        call.respond(HttpStatusCode.OK, items)
     }
     get("/api/v1/accounts/{id}/journal") {
-        val id = call.parameters["id"] ?: return@get call.respond(HttpStatusCode.BadRequest)
-        val journal = ledger.getAccountJournal(UUID.fromString(id))
-            ?: return@get call.respond(HttpStatusCode.NotFound, mapOf("error" to "Account not found"))
-        call.respond(journal)
+        val accountId = parseUuidOrNull(call.parameters["id"])
+            ?: return@get call.respond(HttpStatusCode.BadRequest, ApiError("Invalid account id"))
+        val limit = parseLimitParam(
+            values = call.request.queryParameters.getAll("limit"),
+            defaultLimit = LedgerRepository.DEFAULT_LIST_LIMIT,
+            maxLimit = LedgerRepository.MAX_LIST_LIMIT,
+        )
+        val offset = parseOffsetParam(call.request.queryParameters.getAll("offset"))
+        val journal = ledger.getAccountJournal(accountId, limit = limit, offset = offset)
+            ?: return@get call.respond(HttpStatusCode.NotFound, ApiError("Account not found"))
+        call.respond(HttpStatusCode.OK, journal)
     }
     patch("/api/v1/accounts/{id}/status") {
         val actor = call.authorizeAdmin(adminAuthConfig) ?: return@patch
@@ -280,5 +296,15 @@ private fun parseLimitParam(values: List<String>?, defaultLimit: Int, maxLimit: 
     require(parsed in 1..maxLimit) {
         "limit must be between 1 and $maxLimit"
     }
+    return parsed
+}
+
+private fun parseOffsetParam(values: List<String>?): Long {
+    if (values == null) return 0L
+    require(values.size == 1) { "offset parameter must be specified at most once" }
+    val raw = values.single()
+    val parsed = raw.toLongOrNull()
+        ?: throw IllegalArgumentException("Invalid offset '$raw'; must be a non-negative integer")
+    require(parsed >= 0L) { "offset must be non-negative" }
     return parsed
 }

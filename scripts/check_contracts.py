@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify OpenAPI 3.0 spec and k6 load test stay in sync with Ktor Routes.kt."""
+"""Verify OpenAPI 3.0 spec, docs tables, and k6 load test stay in sync with Ktor Routes.kt."""
 
 from __future__ import annotations
 
@@ -13,8 +13,11 @@ import yaml
 ROOT = Path(__file__).resolve().parent.parent
 OPENAPI_PATH = ROOT / "docs" / "openapi.yaml"
 PUBLIC_CONTRACT_PATH = ROOT / "docs" / "public-api-contract.md"
+ARCHITECTURE_PATH = ROOT / "docs" / "architecture.md"
 ROUTES_PATH = ROOT / "backend/src/main/kotlin/com/openpay/ledger/backend/routes/Routes.kt"
 K6_PATH = ROOT / "loadtest/k6_ledger.js"
+
+ARCH_SUMMARY_HEADING = "## REST Endpoints Summary"
 
 ROUTE_START_RE = re.compile(r'\b(get|post|patch|put|delete)\(\s*"([^"]+)"\s*\)\s*\{')
 CONTRACT_ROW_RE = re.compile(
@@ -171,24 +174,36 @@ def extract_public_contract_routes(markdown: str) -> dict[tuple[str, str], bool]
     return routes
 
 
-def validate_public_contract(
+def validate_markdown_routes(
+    source_name: str,
     ktor_routes: dict[tuple[str, str], bool],
-    contract_routes: dict[tuple[str, str], bool],
+    doc_routes: dict[tuple[str, str], bool],
     errors: list[str],
 ) -> None:
-    missing = sorted(set(ktor_routes) - set(contract_routes))
-    extra = sorted(set(contract_routes) - set(ktor_routes))
+    missing = sorted(set(ktor_routes) - set(doc_routes))
+    extra = sorted(set(doc_routes) - set(ktor_routes))
     for method, path in missing:
-        errors.append(f"Route in Routes.kt missing from docs/public-api-contract.md: {method} {path}")
+        errors.append(f"Route in Routes.kt missing from {source_name}: {method} {path}")
     for method, path in extra:
-        errors.append(f"Route in docs/public-api-contract.md missing from Routes.kt: {method} {path}")
-    for key in sorted(set(ktor_routes) & set(contract_routes)):
-        if ktor_routes[key] != contract_routes[key]:
+        errors.append(f"Route in {source_name} missing from Routes.kt: {method} {path}")
+    for key in sorted(set(ktor_routes) & set(doc_routes)):
+        if ktor_routes[key] != doc_routes[key]:
             method, path = key
             errors.append(
                 f"Admin auth mismatch on {method} {path}: "
-                f"Routes.kt={ktor_routes[key]}, public-api-contract.md={contract_routes[key]}"
+                f"Routes.kt={ktor_routes[key]}, {source_name}={doc_routes[key]}"
             )
+
+
+def extract_architecture_routes(markdown: str) -> dict[tuple[str, str], bool]:
+    heading_idx = markdown.find(ARCH_SUMMARY_HEADING)
+    if heading_idx == -1:
+        return {}
+    section = markdown[heading_idx:]
+    next_heading = re.search(r"^##\s+", section[len(ARCH_SUMMARY_HEADING):], re.MULTILINE)
+    if next_heading:
+        section = section[: len(ARCH_SUMMARY_HEADING) + next_heading.start()]
+    return extract_public_contract_routes(section)
 
 
 def main() -> int:
@@ -198,10 +213,14 @@ def main() -> int:
     ktor_routes = extract_ktor_routes(ROUTES_PATH.read_text(encoding="utf-8"))
     openapi_routes = extract_openapi_routes(doc)
     contract_routes = extract_public_contract_routes(PUBLIC_CONTRACT_PATH.read_text(encoding="utf-8"))
+    arch_routes = extract_architecture_routes(ARCHITECTURE_PATH.read_text(encoding="utf-8"))
     if not ktor_routes:
         errors.append("No Ktor routes extracted from Routes.kt")
+    if not arch_routes:
+        errors.append(f"No routes extracted from {ARCH_SUMMARY_HEADING} in docs/architecture.md")
     validate_route_parity(ktor_routes, openapi_routes, errors)
-    validate_public_contract(ktor_routes, contract_routes, errors)
+    validate_markdown_routes("docs/public-api-contract.md", ktor_routes, contract_routes, errors)
+    validate_markdown_routes("docs/architecture.md", ktor_routes, arch_routes, errors)
     validate_k6_contract(K6_PATH.read_text(encoding="utf-8"), ktor_routes, doc, errors)
 
     if errors:
@@ -211,7 +230,7 @@ def main() -> int:
 
     print(
         f"Contract checks passed: {len(ktor_routes)} routes in sync "
-        f"(openapi.yaml & public-api-contract.md <-> Routes.kt, admin auth parity, k6_ledger.js routes & payload)."
+        f"(openapi.yaml, public-api-contract.md & architecture.md <-> Routes.kt, admin auth parity, k6_ledger.js routes & payload)."
     )
     return 0
 

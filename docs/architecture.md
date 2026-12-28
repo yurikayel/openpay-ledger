@@ -139,7 +139,7 @@ di/             kotlin-inject components (expect/actual engines)
 
 ## REST Endpoints Summary
 
-Formal contract: [openapi.yaml](./openapi.yaml) (verified against `Routes.kt` by `scripts/check_contracts.py` in CI).
+Formal contract: [openapi.yaml](./openapi.yaml) (verified together with `docs/public-api-contract.md` and this table against `Routes.kt` by `scripts/check_contracts.py` in CI).
 
 | Method | Path | Auth | Purpose |
 | --- | --- | --- | --- |
@@ -147,8 +147,8 @@ Formal contract: [openapi.yaml](./openapi.yaml) (verified against `Routes.kt` by
 | `GET` | `/metrics` | Public* | Prometheus text exposition metrics |
 | `GET` | `/api/v1/accounts` | Public | List accounts (incl. system contra-accounts) |
 | `GET` | `/api/v1/accounts/{id}` | Public | Account details and cached balance |
-| `GET` | `/api/v1/accounts/{id}/statement` | Public | Account transactions (newest first) |
-| `GET` | `/api/v1/accounts/{id}/journal` | Public | Double-entry journal entries and totals |
+| `GET` | `/api/v1/accounts/{id}/statement` | Public | Account transactions (newest first, bounded `limit`/`offset`, `created_at DESC, id DESC`, `404` unknown) |
+| `GET` | `/api/v1/accounts/{id}/journal` | Public | Double-entry journal entries (bounded `limit`/`offset`, `created_at DESC, id DESC`) and full-account totals |
 | `POST` | `/api/v1/payments` | Public | Atomic idempotent debit (`Idempotency-Key`, `X-Request-Id`) |
 | `GET` | `/api/v1/payments/{id}` | `X-Admin-Api-Key` | Payment summary lookup (no `idempotencyKey`) |
 | `POST` | `/api/v1/payments/{id}/refund` | `X-Admin-Api-Key` | Atomic idempotent compensating refund (audited, `PAYMENT_REFUNDED` outbox) |

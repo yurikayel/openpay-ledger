@@ -55,6 +55,11 @@ data class JournalEntryDraft(
  * operations are exposed; corrections must be recorded as new journal entries.
  */
 class LedgerRepository {
+    companion object {
+        const val DEFAULT_LIST_LIMIT = 50
+        const val MAX_LIST_LIMIT = 200
+    }
+
     fun validateBalanced(lines: List<LedgerLineSpec>) {
         require(lines.size >= 2) { "Journal entry requires at least two ledger lines" }
         var debitTotal = 0L
@@ -129,38 +134,55 @@ class LedgerRepository {
         }
     }
 
-    fun getAccountJournal(accountId: UUID): AccountJournalDto? = transaction {
+    /**
+     * Returns bounded, deterministically ordered journal entries for [accountId]
+     * (`created_at DESC, id DESC`), while `debitTotalCents` and `creditTotalCents`
+     * always reflect the account's full totals across all persisted ledger lines.
+     */
+    fun getAccountJournal(
+        accountId: UUID,
+        limit: Int = DEFAULT_LIST_LIMIT,
+        offset: Long = 0L,
+    ): AccountJournalDto? = transaction {
+        require(limit in 1..MAX_LIST_LIMIT) { "limit must be between 1 and $MAX_LIST_LIMIT" }
+        require(offset >= 0L) { "offset must be non-negative" }
         val accountExists = AccountsTable.selectAll()
             .where { AccountsTable.id eq accountId }
             .limit(1)
             .any()
         if (!accountExists) return@transaction null
 
-        val entryIds = LedgerLinesTable
-            .selectAll()
+        val (debitTotal, creditTotal) = fetchAccountLedgerTotals(accountId)
+        val entries = fetchPagedJournalEntries(accountId, limit, offset)
+        AccountJournalDto(accountId.toString(), debitTotal, creditTotal, entries)
+    }
+
+    private fun fetchPagedJournalEntries(accountId: UUID, limit: Int, offset: Long): List<JournalEntryDto> {
+        val accountEntryIds = LedgerLinesTable
+            .select(LedgerLinesTable.journalEntryId)
             .where { LedgerLinesTable.accountId eq accountId }
-            .map { it[LedgerLinesTable.journalEntryId] }
-            .distinct()
+            .withDistinct()
 
-        if (entryIds.isEmpty()) {
-            return@transaction AccountJournalDto(accountId.toString(), 0L, 0L, emptyList())
-        }
+        val entryRows = JournalEntriesTable
+            .selectAll()
+            .where { JournalEntriesTable.id inSubQuery accountEntryIds }
+            .orderBy(JournalEntriesTable.createdAt to SortOrder.DESC, JournalEntriesTable.id to SortOrder.DESC)
+            .limit(limit)
+            .offset(offset)
+            .toList()
+        if (entryRows.isEmpty()) return emptyList()
 
+        val pageEntryIds = entryRows.map { it[JournalEntriesTable.id] }
         val linesByEntry = LedgerLinesTable
             .selectAll()
-            .where { LedgerLinesTable.journalEntryId inList entryIds }
-            .orderBy(LedgerLinesTable.createdAt to SortOrder.ASC)
+            .where { LedgerLinesTable.journalEntryId inList pageEntryIds }
+            .orderBy(LedgerLinesTable.createdAt to SortOrder.ASC, LedgerLinesTable.id to SortOrder.ASC)
             .map(::rowToLineDto)
             .groupBy { it.first }
 
-        val entries = JournalEntriesTable
-            .selectAll()
-            .where { JournalEntriesTable.id inList entryIds }
-            .orderBy(JournalEntriesTable.createdAt to SortOrder.DESC)
-            .map { row -> rowToEntryDto(row, linesByEntry[row[JournalEntriesTable.id]].orEmpty().map { it.second }) }
-
-        val (debitTotal, creditTotal) = sumAccountLines(accountId.toString(), entries)
-        AccountJournalDto(accountId.toString(), debitTotal, creditTotal, entries)
+        return entryRows.map { row ->
+            rowToEntryDto(row, linesByEntry[row[JournalEntriesTable.id]].orEmpty().map { it.second })
+        }
     }
 
     /** Returns global `(debitTotalCents, creditTotalCents)` across all persisted ledger lines. */
@@ -258,19 +280,20 @@ class LedgerRepository {
         }
     }
 
-    private fun sumAccountLines(accountId: String, entries: List<JournalEntryDto>): Pair<Long, Long> {
-        var debits = 0L
-        var credits = 0L
-        for (entry in entries) {
-            for (line in entry.lines) {
-                if (line.accountId != accountId) continue
-                when (line.direction) {
-                    LedgerDirection.DEBIT -> debits = Math.addExact(debits, line.amountCents)
-                    LedgerDirection.CREDIT -> credits = Math.addExact(credits, line.amountCents)
-                }
+    private fun fetchAccountLedgerTotals(accountId: UUID): Pair<Long, Long> {
+        val sql = """
+            SELECT COALESCE(SUM(CASE WHEN direction = 'DEBIT' THEN amount_cents ELSE 0 END), 0) AS debit_total,
+                   COALESCE(SUM(CASE WHEN direction = 'CREDIT' THEN amount_cents ELSE 0 END), 0) AS credit_total
+            FROM ledger_lines
+            WHERE account_id = ?
+        """.trimIndent()
+        val conn = TransactionManager.current().connection.connection as Connection
+        return conn.prepareStatement(sql).use { stmt ->
+            stmt.setObject(1, accountId)
+            stmt.executeQuery().use { rs ->
+                if (rs.next()) rs.getLong("debit_total") to rs.getLong("credit_total") else 0L to 0L
             }
         }
-        return debits to credits
     }
 
     private fun rowToLineDto(row: ResultRow): Pair<UUID, LedgerLineDto> =
