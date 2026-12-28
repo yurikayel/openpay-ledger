@@ -13,6 +13,8 @@ import com.openpay.ledger.backend.routes.configureAdminRoutes
 import com.openpay.ledger.backend.routes.configureHealthRoutes
 import com.openpay.ledger.backend.routes.configureMetricsRoutes
 import com.openpay.ledger.backend.routes.configurePaymentRoutes
+import com.openpay.ledger.backend.security.AdminAuth
+import com.openpay.ledger.backend.security.AdminAuthConfig
 import com.openpay.ledger.backend.webhook.KtorWebhookTransport
 import com.openpay.ledger.backend.webhook.OutboxWorker
 import com.openpay.ledger.backend.webhook.OutboxWorkerConfig
@@ -44,8 +46,9 @@ private val logger = LoggerFactory.getLogger("OpenPayApplication")
 fun main() {
     DatabaseFactory.init()
     val workerConfig = OutboxWorkerConfig.fromEnv()
+    val adminAuthConfig = AdminAuthConfig.fromEnv()
     embeddedServer(Netty, port = 8080, host = "0.0.0.0") {
-        module(outboxWorkerConfig = workerConfig)
+        module(outboxWorkerConfig = workerConfig, adminAuthConfig = adminAuthConfig)
     }.start(wait = true)
 }
 
@@ -54,7 +57,9 @@ fun Application.module(
     dbHealthCheck: () -> Boolean = ::checkDatabaseConnection,
     outboxRepository: OutboxRepository = OutboxRepository(),
     metrics: LedgerMetrics = defaultLedgerMetrics(outboxRepository),
+    adminAuthConfig: AdminAuthConfig = AdminAuthConfig.fromEnv(),
 ) {
+    adminAuthConfig.logStartupPolicy(logger)
     val ledger = LedgerRepository()
     val payments = PaymentRepository(
         outbox = outboxRepository,
@@ -75,6 +80,8 @@ fun Application.module(
         }
         allowHeader(HttpHeaders.ContentType)
         allowHeader("Idempotency-Key")
+        allowHeader(AdminAuth.HEADER_ADMIN_API_KEY)
+        allowHeader(AdminAuth.HEADER_ADMIN_ACTOR)
         allowMethod(HttpMethod.Get)
         allowMethod(HttpMethod.Post)
         allowMethod(HttpMethod.Patch)
@@ -94,9 +101,14 @@ fun Application.module(
     routing {
         configureHealthRoutes(dbHealthCheck = dbHealthCheck)
         configureMetricsRoutes(metrics = metrics)
-        configureAccountRoutes()
+        configureAccountRoutes(adminAuthConfig = adminAuthConfig)
         configurePaymentRoutes(payments = payments)
-        configureAdminRoutes(ledger = ledger, outbox = outboxRepository, metrics = metrics)
+        configureAdminRoutes(
+            ledger = ledger,
+            outbox = outboxRepository,
+            metrics = metrics,
+            adminAuthConfig = adminAuthConfig,
+        )
     }
     wireOutboxWorker(outboxWorkerConfig, outboxRepository)
 }

@@ -142,12 +142,22 @@ Full OpenAPI 3.0 specification: [docs/openapi.yaml](./docs/openapi.yaml)
 | GET | `/api/v1/accounts/{id}/statement` | Transaction list (newest first) |
 | GET | `/api/v1/accounts/{id}/journal` | Double-entry journal entries + debit/credit totals |
 | POST | `/api/v1/payments` | Idempotent debit (`Idempotency-Key` header) |
-| PATCH | `/api/v1/accounts/{id}/status` | Block / unblock account |
+| PATCH | `/api/v1/accounts/{id}/status` | Block / unblock account (**admin auth required**) |
 | GET | `/api/v1/audit` | Audit trail |
-| GET | `/api/v1/admin/reconcile` | Reconcile cached balances vs. `ledger_lines` |
-| POST | `/api/v1/admin/outbox/{id}/replay` | Requeue a `DEAD_LETTER` outbox event to `PENDING` |
+| GET | `/api/v1/admin/reconcile` | Reconcile cached balances vs. `ledger_lines` (**admin auth required**) |
+| POST | `/api/v1/admin/outbox/{id}/replay` | Requeue a `DEAD_LETTER` outbox event to `PENDING` (**admin auth required**) |
 
 Payment errors return JSON `{ "error": "..." }`: **400** for invalid amount (`<= 0`), blank idempotency key, blocked accounts, insufficient funds, or missing accounts; **409 Conflict** when an `Idempotency-Key` is reused with different parameters; **503** when the database is unavailable.
+
+## Security
+
+Administrative routes (`GET /api/v1/admin/reconcile`, `POST /api/v1/admin/outbox/{id}/replay`, and `PATCH /api/v1/accounts/{id}/status`) are protected by `X-Admin-Api-Key`:
+
+- **Fail-closed default:** When `OPENPAY_ADMIN_API_KEY` is unset, the backend logs a warning and rejects administrative requests with **`503 Service Unavailable`** unless `OPENPAY_ALLOW_INSECURE_ADMIN=true` is explicitly set for local development or demos.
+- **Constant-time verification:** When `OPENPAY_ADMIN_API_KEY` is configured, requests without a key receive **`401 Unauthorized`**, invalid keys receive **`403 Forbidden`**, and keys are verified using SHA-256 + `MessageDigest.isEqual` to avoid leaking key bytes or length via timing.
+- **Audit actor attribution:** Mutating admin operations record `admin:api-key` (or `admin:api-key:<sanitized>` when an optional `X-Admin-Actor` header is supplied, stripped to `[A-Za-z0-9._:@-]` and capped at 64 characters). In insecure dev mode, `admin:insecure-dev` is recorded.
+- **Docker Compose dev default:** `docker-compose.yml` sets `OPENPAY_ADMIN_API_KEY=dev-only-change-me` (explicit non-secret example) and `OPENPAY_ALLOW_INSECURE_ADMIN=false`. Override `OPENPAY_ADMIN_API_KEY` in any shared or deployed environment.
+- **Operational routes:** `/health`, `/metrics`, and read-only wallet endpoints remain accessible without the admin key in this demo configuration; restrict `/metrics` at the ingress/network layer in production.
 
 ## Architectural Decisions & Trade-offs
 
@@ -194,10 +204,10 @@ The backend installs Ktor `MicrometerMetrics` backed by `PrometheusMeterRegistry
 3. **Check readiness, metrics & reconciliation:**
    ```bash
    curl -s http://localhost:8080/health
-   curl -s http://localhost:8080/api/v1/admin/reconcile
+   curl -s -H "X-Admin-Api-Key: dev-only-change-me" http://localhost:8080/api/v1/admin/reconcile
    curl -s http://localhost:8080/metrics | grep openpay_
    ```
-4. **Replay a dead-letter outbox event:** `curl -i -X POST http://localhost:8080/api/v1/admin/outbox/<dead-letter-uuid>/replay` (`200` on replay, `404` if missing, `409` if not `DEAD_LETTER`).
+4. **Replay a dead-letter outbox event:** `curl -i -X POST -H "X-Admin-Api-Key: dev-only-change-me" http://localhost:8080/api/v1/admin/outbox/<dead-letter-uuid>/replay` (`200` on replay, `401` if missing key, `403` if invalid key, `404` if missing, `409` if not `DEAD_LETTER`).
 
 ## Docs
 
