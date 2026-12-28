@@ -9,6 +9,8 @@ Fictional domain demonstrating modular client-server architecture, transactional
 
 ## Architecture
 
+Full diagram, backend internals, security model, and endpoint matrix: [docs/architecture.md](./docs/architecture.md)
+
 ```mermaid
 flowchart LR
   subgraph clients [Clients]

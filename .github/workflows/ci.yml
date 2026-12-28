@@ -35,6 +35,12 @@ jobs:
         with:
           node-version: '20'
 
+      - name: Verify OpenAPI and k6 contracts
+        run: |
+          python3 -c "import yaml" 2>/dev/null || python3 -m pip install --quiet pyyaml
+          python3 scripts/check_contracts.py
+          node --check loadtest/k6_ledger.js
+
       - name: Build and test admin
         working-directory: admin
         run: |
