@@ -14,7 +14,9 @@ import com.openpay.ledger.backend.model.TransactionDto
 import com.openpay.ledger.backend.observability.LedgerMetrics
 import com.openpay.ledger.backend.observability.PaymentOutcome
 import kotlinx.serialization.json.Json
+import org.jetbrains.exposed.sql.Op
 import org.jetbrains.exposed.sql.SortOrder
+import org.jetbrains.exposed.sql.SqlExpressionBuilder.eq
 import org.jetbrains.exposed.sql.SqlExpressionBuilder.minus
 import org.jetbrains.exposed.sql.SqlExpressionBuilder.plus
 import org.jetbrains.exposed.sql.and
@@ -393,16 +395,40 @@ class PaymentRepository(
 }
 
 class AuditRepository {
-    fun list(): List<AuditEventDto> = transaction {
-        AuditEventsTable.selectAll().orderBy(AuditEventsTable.createdAt to SortOrder.DESC).map { row ->
-            AuditEventDto(
-                id = row[AuditEventsTable.id].toString(),
-                actor = row[AuditEventsTable.actor],
-                action = row[AuditEventsTable.action],
-                entityType = row[AuditEventsTable.entityType],
-                entityId = row[AuditEventsTable.entityId]?.toString(),
-                createdAtIso = row[AuditEventsTable.createdAt].format(DateTimeFormatter.ISO_OFFSET_DATE_TIME),
-            )
+    companion object {
+        const val DEFAULT_LIST_LIMIT = 50
+        const val MAX_LIST_LIMIT = 200
+        const val MAX_FILTER_LENGTH = 64
+    }
+
+    fun list(
+        limit: Int = DEFAULT_LIST_LIMIT,
+        actor: String? = null,
+        action: String? = null,
+    ): List<AuditEventDto> = transaction {
+        require(limit in 1..MAX_LIST_LIMIT) { "limit must be between 1 and $MAX_LIST_LIMIT" }
+        val filters = buildList<Op<Boolean>> {
+            if (actor != null) add(AuditEventsTable.actor eq actor)
+            if (action != null) add(AuditEventsTable.action eq action)
         }
+        val query = if (filters.isEmpty()) {
+            AuditEventsTable.selectAll()
+        } else {
+            val predicate = filters.reduce { acc, next -> acc and next }
+            AuditEventsTable.selectAll().where { predicate }
+        }
+        query
+            .orderBy(AuditEventsTable.createdAt to SortOrder.DESC, AuditEventsTable.id to SortOrder.DESC)
+            .limit(limit)
+            .map { row ->
+                AuditEventDto(
+                    id = row[AuditEventsTable.id].toString(),
+                    actor = row[AuditEventsTable.actor],
+                    action = row[AuditEventsTable.action],
+                    entityType = row[AuditEventsTable.entityType],
+                    entityId = row[AuditEventsTable.entityId]?.toString(),
+                    createdAtIso = row[AuditEventsTable.createdAt].format(DateTimeFormatter.ISO_OFFSET_DATE_TIME),
+                )
+            }
     }
 }

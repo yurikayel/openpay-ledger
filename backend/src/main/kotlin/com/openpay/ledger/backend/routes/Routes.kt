@@ -84,7 +84,23 @@ fun Route.configureAccountRoutes(adminAuthConfig: AdminAuthConfig = AdminAuthCon
         call.respond(HttpStatusCode.NoContent)
     }
     get("/api/v1/audit") {
-        call.respond(audit.list())
+        call.authorizeAdmin(adminAuthConfig) ?: return@get
+        val limit = parseLimitParam(
+            values = call.request.queryParameters.getAll("limit"),
+            defaultLimit = AuditRepository.DEFAULT_LIST_LIMIT,
+            maxLimit = AuditRepository.MAX_LIST_LIMIT,
+        )
+        val actor = parseAuditFilterParam(
+            name = "actor",
+            values = call.request.queryParameters.getAll("actor"),
+            pattern = AUDIT_ACTOR_FILTER_PATTERN,
+        )
+        val action = parseAuditFilterParam(
+            name = "action",
+            values = call.request.queryParameters.getAll("action"),
+            pattern = AUDIT_ACTION_FILTER_PATTERN,
+        )
+        call.respond(HttpStatusCode.OK, audit.list(limit = limit, actor = actor, action = action))
     }
 }
 
@@ -115,7 +131,11 @@ fun Route.configureAdminRoutes(
     get("/api/v1/admin/outbox") {
         call.authorizeAdmin(adminAuthConfig) ?: return@get
         val statusFilter = parseOutboxStatusParam(call.request.queryParameters.getAll("status"))
-        val limit = parseOutboxLimitParam(call.request.queryParameters.getAll("limit"))
+        val limit = parseLimitParam(
+            values = call.request.queryParameters.getAll("limit"),
+            defaultLimit = OutboxRepository.DEFAULT_LIST_LIMIT,
+            maxLimit = OutboxRepository.MAX_LIST_LIMIT,
+        )
         val events = outbox.listSummaries(status = statusFilter, limit = limit)
         call.respond(
             HttpStatusCode.OK,
@@ -143,6 +163,8 @@ fun Route.configureAdminRoutes(
 }
 
 private val ALLOWED_OUTBOX_STATUSES = OutboxEventStatus.entries.associateBy { it.name }
+private val AUDIT_ACTOR_FILTER_PATTERN = Regex("^[A-Za-z0-9._:@-]{1,${AuditRepository.MAX_FILTER_LENGTH}}$")
+private val AUDIT_ACTION_FILTER_PATTERN = Regex("^[A-Za-z0-9_:-]{1,${AuditRepository.MAX_FILTER_LENGTH}}$")
 
 private fun parseOutboxStatusParam(values: List<String>?): OutboxEventStatus? {
     if (values == null) return null
@@ -154,16 +176,26 @@ private fun parseOutboxStatusParam(values: List<String>?): OutboxEventStatus? {
         )
 }
 
-private fun parseOutboxLimitParam(values: List<String>?): Int {
-    if (values == null) return OutboxRepository.DEFAULT_LIST_LIMIT
+private fun parseAuditFilterParam(name: String, values: List<String>?, pattern: Regex): String? {
+    if (values == null) return null
+    require(values.size == 1) { "$name parameter must be specified at most once" }
+    val raw = values.single()
+    require(pattern.matches(raw)) {
+        "Invalid $name filter; must be 1..${AuditRepository.MAX_FILTER_LENGTH} allowed characters"
+    }
+    return raw
+}
+
+private fun parseLimitParam(values: List<String>?, defaultLimit: Int, maxLimit: Int): Int {
+    if (values == null) return defaultLimit
     require(values.size == 1) { "limit parameter must be specified at most once" }
     val raw = values.single()
     val parsed = raw.toIntOrNull()
         ?: throw IllegalArgumentException(
-            "Invalid limit '$raw'; must be an integer between 1 and ${OutboxRepository.MAX_LIST_LIMIT}",
+            "Invalid limit '$raw'; must be an integer between 1 and $maxLimit",
         )
-    require(parsed in 1..OutboxRepository.MAX_LIST_LIMIT) {
-        "limit must be between 1 and ${OutboxRepository.MAX_LIST_LIMIT}"
+    require(parsed in 1..maxLimit) {
+        "limit must be between 1 and $maxLimit"
     }
     return parsed
 }

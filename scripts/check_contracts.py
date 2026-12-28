@@ -12,10 +12,15 @@ import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
 OPENAPI_PATH = ROOT / "docs" / "openapi.yaml"
+PUBLIC_CONTRACT_PATH = ROOT / "docs" / "public-api-contract.md"
 ROUTES_PATH = ROOT / "backend/src/main/kotlin/com/openpay/ledger/backend/routes/Routes.kt"
 K6_PATH = ROOT / "loadtest/k6_ledger.js"
 
 ROUTE_START_RE = re.compile(r'\b(get|post|patch|put|delete)\(\s*"([^"]+)"\s*\)\s*\{')
+CONTRACT_ROW_RE = re.compile(
+    r"^\|\s*`(GET|POST|PATCH|PUT|DELETE)`\s*\|\s*`(/[^`]+)`\s*\|\s*([^|]*)\|",
+    re.MULTILINE,
+)
 K6_CALL_RE = re.compile(r"http\.(get|post|patch|put|del)\(\s*`\$\{BASE_URL\}(/[^`?$]+)")
 K6_PAYLOAD_KEY_RE = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*[,:]", re.MULTILINE)
 REF_KEY = "$ref"
@@ -156,15 +161,47 @@ def validate_k6_contract(
         errors.append(f"k6_ledger.js payment payload missing required fields: {missing_fields}")
 
 
+def extract_public_contract_routes(markdown: str) -> dict[tuple[str, str], bool]:
+    routes: dict[tuple[str, str], bool] = {}
+    for match in CONTRACT_ROW_RE.finditer(markdown):
+        method = match.group(1).upper()
+        path = match.group(2)
+        headers_cell = match.group(3)
+        routes[(method, path)] = "X-Admin-Api-Key" in headers_cell
+    return routes
+
+
+def validate_public_contract(
+    ktor_routes: dict[tuple[str, str], bool],
+    contract_routes: dict[tuple[str, str], bool],
+    errors: list[str],
+) -> None:
+    missing = sorted(set(ktor_routes) - set(contract_routes))
+    extra = sorted(set(contract_routes) - set(ktor_routes))
+    for method, path in missing:
+        errors.append(f"Route in Routes.kt missing from docs/public-api-contract.md: {method} {path}")
+    for method, path in extra:
+        errors.append(f"Route in docs/public-api-contract.md missing from Routes.kt: {method} {path}")
+    for key in sorted(set(ktor_routes) & set(contract_routes)):
+        if ktor_routes[key] != contract_routes[key]:
+            method, path = key
+            errors.append(
+                f"Admin auth mismatch on {method} {path}: "
+                f"Routes.kt={ktor_routes[key]}, public-api-contract.md={contract_routes[key]}"
+            )
+
+
 def main() -> int:
     errors: list[str] = []
     raw_doc = yaml.safe_load(OPENAPI_PATH.read_text(encoding="utf-8"))
     doc = validate_openapi_structure(raw_doc, errors)
     ktor_routes = extract_ktor_routes(ROUTES_PATH.read_text(encoding="utf-8"))
     openapi_routes = extract_openapi_routes(doc)
+    contract_routes = extract_public_contract_routes(PUBLIC_CONTRACT_PATH.read_text(encoding="utf-8"))
     if not ktor_routes:
         errors.append("No Ktor routes extracted from Routes.kt")
     validate_route_parity(ktor_routes, openapi_routes, errors)
+    validate_public_contract(ktor_routes, contract_routes, errors)
     validate_k6_contract(K6_PATH.read_text(encoding="utf-8"), ktor_routes, doc, errors)
 
     if errors:
@@ -174,7 +211,7 @@ def main() -> int:
 
     print(
         f"Contract checks passed: {len(ktor_routes)} routes in sync "
-        f"(openapi.yaml <-> Routes.kt, admin auth parity, k6_ledger.js routes & payload)."
+        f"(openapi.yaml & public-api-contract.md <-> Routes.kt, admin auth parity, k6_ledger.js routes & payload)."
     )
     return 0
 

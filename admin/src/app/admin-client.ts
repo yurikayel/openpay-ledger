@@ -1,6 +1,8 @@
-import type { OutboxEventStatus, OutboxStatusFilter } from './models';
+import type { AuditQueryOptions, OutboxEventStatus, OutboxStatusFilter } from './models';
 
 export const ADMIN_API_KEY_HEADER = 'X-Admin-Api-Key';
+export const DEFAULT_AUDIT_LIMIT = 50;
+export const MAX_AUDIT_LIMIT = 200;
 export const DEFAULT_OUTBOX_LIMIT = 50;
 export const MAX_OUTBOX_LIMIT = 200;
 export const OUTBOX_STATUS_OPTIONS: readonly OutboxStatusFilter[] = [
@@ -57,8 +59,44 @@ export function buildAccountStatusUrl(baseUrl: string, accountId: string): strin
   return `${normalizeBaseUrl(baseUrl)}/api/v1/accounts/${encodeURIComponent(accountId.trim())}/status`;
 }
 
-export function buildAuditUrl(baseUrl: string): string {
-  return `${normalizeBaseUrl(baseUrl)}/api/v1/audit`;
+export function clampPageLimit(
+  limit: number | undefined,
+  defaultLimit: number,
+  maxLimit: number,
+): number {
+  const truncated = limit === undefined ? defaultLimit : Math.trunc(limit);
+  const resolved = Number.isFinite(truncated) && truncated !== 0 ? truncated : defaultLimit;
+  return Math.min(maxLimit, Math.max(1, resolved));
+}
+
+export function isAdminAuthErrorStatus(status: unknown): boolean {
+  return status === 401 || status === 403 || status === 503;
+}
+
+export function extractHttpStatus(err: unknown): number | null {
+  if (typeof err !== 'object' || err === null) {
+    return null;
+  }
+  const status = (err as { status?: unknown }).status;
+  return typeof status === 'number' ? status : null;
+}
+
+export function buildAuditUrl(baseUrl: string, options: AuditQueryOptions = {}): string {
+  const params = new URLSearchParams();
+  if (options.limit !== undefined) {
+    params.set('limit', String(clampPageLimit(options.limit, DEFAULT_AUDIT_LIMIT, MAX_AUDIT_LIMIT)));
+  }
+  const actor = options.actor?.trim();
+  if (actor) {
+    params.set('actor', actor);
+  }
+  const action = options.action?.trim();
+  if (action) {
+    params.set('action', action);
+  }
+  const query = params.toString();
+  const path = `${normalizeBaseUrl(baseUrl)}/api/v1/audit`;
+  return query ? `${path}?${query}` : path;
 }
 
 export function buildReconcileUrl(baseUrl: string): string {
@@ -70,7 +108,7 @@ export function buildOutboxListUrl(
   status: OutboxStatusFilter = 'DEAD_LETTER',
   limit: number = DEFAULT_OUTBOX_LIMIT,
 ): string {
-  const safeLimit = Math.min(MAX_OUTBOX_LIMIT, Math.max(1, Math.trunc(limit) || DEFAULT_OUTBOX_LIMIT));
+  const safeLimit = clampPageLimit(limit, DEFAULT_OUTBOX_LIMIT, MAX_OUTBOX_LIMIT);
   const params = new URLSearchParams();
   if (status !== 'ALL') {
     params.set('status', status);
