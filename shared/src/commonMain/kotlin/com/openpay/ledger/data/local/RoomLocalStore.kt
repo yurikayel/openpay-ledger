@@ -12,6 +12,7 @@ class RoomLocalStore(
 ) : LocalStore {
     private val accounts = database.accountDao()
     private val transactions = database.transactionDao()
+    private val offlineQueue = database.offlineQueueDao()
 
     override fun observeAccount(accountId: String): Flow<Account?> =
         accounts.observe(accountId).map { it?.toDomain() }
@@ -25,6 +26,17 @@ class RoomLocalStore(
 
     override suspend fun saveTransactions(accountId: String, items: List<Transaction>) {
         transactions.upsertAll(items.map { it.toEntity() })
+    }
+
+    override suspend fun loadOfflineQueueSnapshot(): String? =
+        offlineQueue.load(QUEUE_SNAPSHOT_ID)
+
+    override suspend fun saveOfflineQueueSnapshot(snapshotJson: String) {
+        offlineQueue.upsert(OfflineQueueSnapshotEntity(id = QUEUE_SNAPSHOT_ID, payloadJson = snapshotJson))
+    }
+
+    private companion object {
+        const val QUEUE_SNAPSHOT_ID = "default"
     }
 }
 

@@ -16,7 +16,7 @@ flowchart LR
   subgraph shared ["shared/ (KMP)"]
     UI["presentation/ (Compose UI, ViewModels)"]
     Domain["domain/ (Models, Repository Interfaces)"]
-    Data["data/ (Room DAOs, Ktor Client, OfflinePaymentQueue*)"]
+    Data["data/ (Room DAOs, Ktor Client, OfflinePaymentQueue)"]
     DI["di/ (kotlin-inject)"]
   end
 
@@ -67,7 +67,7 @@ flowchart LR
   Worker -->|"POST + HMAC-SHA256"| WH
 ```
 
-\* `OfflinePaymentQueue` (`shared/src/commonMain`) is implemented and tested via `commonTest` as a standalone store-and-forward component and is not yet wired into `PaymentRepositoryImpl`.
+`OfflinePaymentQueue` (`shared/src/commonMain`) is wired into `PaymentRepositoryImpl`, persisting JSON snapshots via `LocalStore` (Room `offline_queue_snapshots` table on Android/Desktop, in-memory fallback on Wasm). Transient network and `5xx` payment failures enqueue with the exact `idempotencyKey` (deterministic `4xx` client errors are never enqueued), and `flushPending()` / `retryDue()` replay due items with exponential backoff, dead-letter exhaustion, and already-accepted deduplication.
 
 ## KMP Shared Layers (`shared/`)
 

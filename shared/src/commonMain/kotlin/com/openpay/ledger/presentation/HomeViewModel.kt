@@ -4,6 +4,7 @@ import com.openpay.ledger.data.remote.OpenPayApi
 import com.openpay.ledger.domain.model.AccountStatus
 import com.openpay.ledger.domain.model.PaymentRequest
 import com.openpay.ledger.domain.repository.AccountRepository
+import com.openpay.ledger.domain.repository.PaymentQueuedException
 import com.openpay.ledger.domain.repository.PaymentRepository
 import com.openpay.ledger.domain.repository.StatementRepository
 import kotlinx.coroutines.CoroutineScope
@@ -33,6 +34,16 @@ class HomeViewModel @Inject constructor(
     private var accountId: String? = null
 
     init {
+        scope.launch {
+            payments.observeQueueState().collect { queueState ->
+                _uiState.update {
+                    it.copy(
+                        pendingPayments = queueState.pendingCount,
+                        deadLetterPayments = queueState.deadLetterCount,
+                    )
+                }
+            }
+        }
         scope.launch { bootstrap() }
     }
 
@@ -41,6 +52,7 @@ class HomeViewModel @Inject constructor(
         scope.launch {
             _uiState.update { it.copy(isRefreshing = true, error = null) }
             runCatching {
+                payments.flushPending()
                 accounts.refreshAccount(id)
                 statements.refreshStatement(id)
             }.onFailure { e ->
@@ -69,7 +81,12 @@ class HomeViewModel @Inject constructor(
                     ),
                 )
             }.onFailure { e ->
-                _uiState.update { it.copy(error = e.message ?: "Payment failed") }
+                val message = if (e is PaymentQueuedException) {
+                    "Offline: payment queued for retry"
+                } else {
+                    e.message ?: "Payment failed"
+                }
+                _uiState.update { it.copy(error = message) }
             }
             _uiState.update { it.copy(isPaying = false) }
         }
@@ -84,6 +101,7 @@ class HomeViewModel @Inject constructor(
         runCatching {
             val id = api.listAccounts().firstOrNull()?.id ?: error("No demo account in database")
             accountId = id
+            runCatching { payments.flushPending() }
             accounts.refreshAccount(id)
             statements.refreshStatement(id)
             combine(
@@ -114,4 +132,6 @@ data class HomeUiState(
     val isRefreshing: Boolean = false,
     val isPaying: Boolean = false,
     val error: String? = null,
+    val pendingPayments: Int = 0,
+    val deadLetterPayments: Int = 0,
 )

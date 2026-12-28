@@ -9,6 +9,7 @@ import kotlinx.coroutines.flow.map
 class MemoryLocalStore : LocalStore {
     private val accounts = MutableStateFlow<Map<String, Account>>(emptyMap())
     private val transactions = MutableStateFlow<Map<String, List<Transaction>>>(emptyMap())
+    private var offlineQueueSnapshot: String? = null
 
     override fun observeAccount(accountId: String): Flow<Account?> =
         accounts.map { it[accountId] }
@@ -22,6 +23,12 @@ class MemoryLocalStore : LocalStore {
 
     override suspend fun saveTransactions(accountId: String, items: List<Transaction>) {
         transactions.value = transactions.value + (accountId to items)
+    }
+
+    override suspend fun loadOfflineQueueSnapshot(): String? = offlineQueueSnapshot
+
+    override suspend fun saveOfflineQueueSnapshot(snapshotJson: String) {
+        offlineQueueSnapshot = snapshotJson
     }
 }
 

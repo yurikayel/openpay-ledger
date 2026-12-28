@@ -78,6 +78,13 @@ fun HomeScreen(
             }
         }
 
+        if (state.pendingPayments > 0 || state.deadLetterPayments > 0) {
+            Text(
+                "Offline queue: ${state.pendingPayments} pending · ${state.deadLetterPayments} dead-letter",
+                style = MaterialTheme.typography.bodySmall,
+            )
+        }
+
         Text("Statement", style = MaterialTheme.typography.titleMedium)
         if (state.transactions.isEmpty() && !state.isLoading) {
             Text("No transactions yet.", style = MaterialTheme.typography.bodySmall)
