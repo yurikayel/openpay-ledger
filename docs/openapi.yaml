@@ -30,6 +30,22 @@ paths:
               schema:
                 $ref: '#/components/schemas/HealthResponseDto'
 
+  /metrics:
+    get:
+      summary: Prometheus metrics scrape endpoint
+      description: |
+        Exposes JVM/Ktor metrics via Micrometer together with OpenPay business metrics:
+        `openpay_payments_total{outcome="accepted|idempotent|insufficient_funds|conflict|invalid"}`,
+        `openpay_credits_total`, `openpay_outbox_pending`, and `openpay_outbox_dlq`.
+      operationId: getMetrics
+      responses:
+        '200':
+          description: Prometheus text exposition format (version 0.0.4)
+          content:
+            text/plain; version=0.0.4:
+              schema:
+                type: string
+
   /api/v1/accounts:
     get:
       summary: List all accounts (including system contra-accounts)

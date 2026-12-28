@@ -110,6 +110,14 @@ class OutboxRepository {
             ?.let(::rowToDto)
     }
 
+    fun countByStatus(statuses: Collection<OutboxEventStatus>): Long = transaction {
+        if (statuses.isEmpty()) return@transaction 0L
+        OutboxEventsTable
+            .selectAll()
+            .where { OutboxEventsTable.status inList statuses.map { it.name } }
+            .count()
+    }
+
     fun markSent(id: UUID, now: OffsetDateTime = OffsetDateTime.now()): Boolean = transaction {
         val updated = OutboxEventsTable.update({ OutboxEventsTable.id eq id }) {
             it[status] = OutboxEventStatus.SENT.name

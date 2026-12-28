@@ -1,0 +1,108 @@
+package com.openpay.ledger.backend
+
+import com.openpay.ledger.backend.db.AccountsTable
+import com.openpay.ledger.backend.db.AuditEventsTable
+import com.openpay.ledger.backend.db.JournalEntriesTable
+import com.openpay.ledger.backend.db.LedgerLinesTable
+import com.openpay.ledger.backend.db.OutboxEventsTable
+import com.openpay.ledger.backend.db.TransactionsTable
+import com.openpay.ledger.backend.model.JournalEntryType
+import com.openpay.ledger.backend.model.LedgerDirection
+import com.openpay.ledger.backend.repo.JournalEntryDraft
+import com.openpay.ledger.backend.repo.LedgerLineSpec
+import com.openpay.ledger.backend.repo.LedgerRepository
+import com.openpay.ledger.backend.repo.SystemAccounts
+import org.jetbrains.exposed.sql.insert
+import org.jetbrains.exposed.sql.selectAll
+import org.jetbrains.exposed.sql.transactions.transaction
+import org.junit.Assume.assumeTrue
+import java.time.OffsetDateTime
+import java.util.UUID
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertTrue
+
+class FlywayMigrationTest {
+    @Test
+    fun flywayAppliesV1AndV2AndImmutabilityTriggersBlockMutation() {
+        assumeTrue(
+            "Skipping Flyway PostgreSQL verification when OPENPAY_TEST_JDBC_URL is not PostgreSQL",
+            TestDatabase.isExternalPostgreSql(),
+        )
+        TestDatabase.connectAndReset(
+            "openpay_flyway",
+            AccountsTable,
+            TransactionsTable,
+            AuditEventsTable,
+            OutboxEventsTable,
+            JournalEntriesTable,
+            LedgerLinesTable,
+        )
+
+        val appliedVersions = transaction {
+            exec("SELECT version FROM flyway_schema_history WHERE success = true ORDER BY installed_rank") { rs ->
+                buildList {
+                    while (rs.next()) {
+                        rs.getString("version")?.let(::add)
+                    }
+                }
+            }.orEmpty()
+        }
+        assertEquals(listOf("1", "2"), appliedVersions)
+
+        val seededIds = transaction {
+            AccountsTable.selectAll()
+                .where {
+                    AccountsTable.id inList listOf(
+                        SystemAccounts.TREASURY_ID,
+                        SystemAccounts.MERCHANT_CLEARING_ID,
+                    )
+                }
+                .map { it[AccountsTable.id] }
+                .toSet()
+        }
+        assertEquals(setOf(SystemAccounts.TREASURY_ID, SystemAccounts.MERCHANT_CLEARING_ID), seededIds)
+
+        val accountId = UUID.randomUUID()
+        transaction {
+            AccountsTable.insert {
+                it[id] = accountId
+                it[ownerName] = "Trigger Holder"
+                it[email] = "trigger-${UUID.randomUUID()}@example.test"
+                it[balance] = 1_000L
+                it[currency] = "BRL"
+                it[status] = "ACTIVE"
+                it[createdAt] = OffsetDateTime.now()
+                it[updatedAt] = OffsetDateTime.now()
+            }
+        }
+
+        val entryId = LedgerRepository().recordEntry(
+            JournalEntryDraft(
+                transactionId = null,
+                idempotencyKey = "flyway-trigger-${UUID.randomUUID()}",
+                entryType = JournalEntryType.CREDIT,
+                description = "Immutability check",
+                lines = listOf(
+                    LedgerLineSpec(SystemAccounts.TREASURY_ID, LedgerDirection.DEBIT, 500L),
+                    LedgerLineSpec(accountId, LedgerDirection.CREDIT, 500L),
+                ),
+            ),
+        )
+
+        val updateLineError = assertFailsWith<Exception> {
+            transaction {
+                exec("UPDATE ledger_lines SET amount_cents = 999 WHERE journal_entry_id = '$entryId'")
+            }
+        }
+        assertTrue(updateLineError.message.orEmpty().contains("append-only"))
+
+        val deleteEntryError = assertFailsWith<Exception> {
+            transaction {
+                exec("DELETE FROM journal_entries WHERE id = '$entryId'")
+            }
+        }
+        assertTrue(deleteEntryError.message.orEmpty().contains("append-only"))
+    }
+}

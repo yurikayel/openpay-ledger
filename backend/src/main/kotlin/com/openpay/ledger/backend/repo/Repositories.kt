@@ -11,6 +11,8 @@ import com.openpay.ledger.backend.model.PaymentCompletedPayload
 import com.openpay.ledger.backend.model.PaymentRequestDto
 import com.openpay.ledger.backend.model.PaymentResultDto
 import com.openpay.ledger.backend.model.TransactionDto
+import com.openpay.ledger.backend.observability.LedgerMetrics
+import com.openpay.ledger.backend.observability.PaymentOutcome
 import kotlinx.serialization.json.Json
 import org.jetbrains.exposed.sql.SortOrder
 import org.jetbrains.exposed.sql.SqlExpressionBuilder.minus
@@ -95,7 +97,10 @@ class StatementRepository {
 class PaymentRepository(
     private val outbox: OutboxRepository = OutboxRepository(),
     private val ledger: LedgerRepository = LedgerRepository(),
+    private val metrics: LedgerMetrics? = null,
 ) {
+    private data class IdempotentResult(val dto: PaymentResultDto, val replayed: Boolean)
+
     private companion object {
         const val INSUFFICIENT_FUNDS = "Insufficient funds"
         const val UNIQUE_VIOLATION_SQL_STATE = "23505"
@@ -104,13 +109,35 @@ class PaymentRepository(
     }
 
     fun pay(request: PaymentRequestDto, headerKey: String?): PaymentResultDto {
-        require(request.amountCents > 0) { "amountCents must be positive" }
-        val key = headerKey?.takeIf { it.isNotBlank() } ?: request.idempotencyKey
-        require(key.isNotBlank()) { "idempotencyKey must not be blank" }
-        val accountId = UUID.fromString(request.accountId)
+        val (accountId, key) = try {
+            require(request.amountCents > 0) { "amountCents must be positive" }
+            val resolvedKey = headerKey?.takeIf { it.isNotBlank() } ?: request.idempotencyKey
+            require(resolvedKey.isNotBlank()) { "idempotencyKey must not be blank" }
+            UUID.fromString(request.accountId) to resolvedKey
+        } catch (ex: IllegalArgumentException) {
+            metrics?.recordPaymentOutcome(PaymentOutcome.INVALID)
+            throw ex
+        }
 
-        return runIdempotent(key, accountId, request.amountCents, TYPE_DEBIT) {
-            executePayment(accountId, request, key)
+        return try {
+            val outcome = runIdempotent(key, accountId, request.amountCents, TYPE_DEBIT) {
+                executePayment(accountId, request, key)
+            }
+            metrics?.recordPaymentOutcome(
+                if (outcome.replayed) PaymentOutcome.IDEMPOTENT else PaymentOutcome.ACCEPTED,
+            )
+            outcome.dto
+        } catch (ex: IdempotencyConflictException) {
+            metrics?.recordPaymentOutcome(PaymentOutcome.CONFLICT)
+            throw ex
+        } catch (ex: IllegalArgumentException) {
+            val metricOutcome = if (ex.message == INSUFFICIENT_FUNDS) {
+                PaymentOutcome.INSUFFICIENT_FUNDS
+            } else {
+                PaymentOutcome.INVALID
+            }
+            metrics?.recordPaymentOutcome(metricOutcome)
+            throw ex
         }
     }
 
@@ -131,9 +158,13 @@ class PaymentRepository(
         require(idempotencyKey.isNotBlank()) { "idempotencyKey must not be blank" }
         require(entryType != JournalEntryType.PAYMENT) { "credit requires CREDIT or ADJUSTMENT entryType" }
 
-        return runIdempotent(idempotencyKey, accountId, amountCents, TYPE_CREDIT) {
+        val outcome = runIdempotent(idempotencyKey, accountId, amountCents, TYPE_CREDIT) {
             executeCredit(accountId, amountCents, idempotencyKey, reason, entryType)
         }
+        if (!outcome.replayed) {
+            metrics?.recordCredit()
+        }
+        return outcome.dto
     }
 
     private fun runIdempotent(
@@ -141,13 +172,13 @@ class PaymentRepository(
         accountId: UUID,
         amountCents: Long,
         expectedType: String,
-        action: () -> PaymentResultDto,
-    ): PaymentResultDto = try {
+        action: () -> IdempotentResult,
+    ): IdempotentResult = try {
         action()
     } catch (ex: Throwable) {
         if (isUniqueConstraintViolation(ex) || ex.message == INSUFFICIENT_FUNDS) {
             transaction { findExistingTransaction(key, accountId, amountCents, expectedType) }
-                ?.let { return it }
+                ?.let { return IdempotentResult(it, replayed = true) }
         }
         throw ex
     }
@@ -156,8 +187,9 @@ class PaymentRepository(
         accountId: UUID,
         request: PaymentRequestDto,
         key: String,
-    ): PaymentResultDto = transaction {
-        findExistingTransaction(key, accountId, request.amountCents, TYPE_DEBIT)?.let { return@transaction it }
+    ): IdempotentResult = transaction {
+        findExistingTransaction(key, accountId, request.amountCents, TYPE_DEBIT)
+            ?.let { return@transaction IdempotentResult(it, replayed = true) }
 
         val now = OffsetDateTime.now()
         val (newBalance, currency) = debitAccount(accountId, request.amountCents, now)
@@ -165,7 +197,7 @@ class PaymentRepository(
         recordClearingCredit(accountId, txId, request, key, currency, now)
         enqueuePaymentOutbox(txId, request, key, newBalance, now)
 
-        PaymentResultDto(transactionId = txId.toString(), newBalanceCents = newBalance)
+        IdempotentResult(PaymentResultDto(transactionId = txId.toString(), newBalanceCents = newBalance), replayed = false)
     }
 
     private fun executeCredit(
@@ -174,8 +206,9 @@ class PaymentRepository(
         key: String,
         reason: String,
         entryType: JournalEntryType,
-    ): PaymentResultDto = transaction {
-        findExistingTransaction(key, accountId, amountCents, TYPE_CREDIT)?.let { return@transaction it }
+    ): IdempotentResult = transaction {
+        findExistingTransaction(key, accountId, amountCents, TYPE_CREDIT)
+            ?.let { return@transaction IdempotentResult(it, replayed = true) }
 
         val now = OffsetDateTime.now()
         val (newBalance, currency) = creditAccount(accountId, amountCents, now)
@@ -200,7 +233,7 @@ class PaymentRepository(
             ),
             now = now,
         )
-        PaymentResultDto(transactionId = txId.toString(), newBalanceCents = newBalance)
+        IdempotentResult(PaymentResultDto(transactionId = txId.toString(), newBalanceCents = newBalance), replayed = false)
     }
 
     private fun recordClearingCredit(
