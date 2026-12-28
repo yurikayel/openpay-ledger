@@ -4,10 +4,12 @@ import { Observable } from 'rxjs';
 import { environment } from '../environments/environment';
 import {
   AdminApiKeyStore,
+  DEFAULT_OUTBOX_LIMIT,
   buildAccountStatusUrl,
   buildAccountsUrl,
   buildAdminHeaders,
   buildAuditUrl,
+  buildOutboxListUrl,
   buildOutboxReplayUrl,
   buildReconcileUrl,
 } from './admin-client';
@@ -16,7 +18,10 @@ import type {
   AccountDiscrepancy,
   AuditEvent,
   OutboxEvent,
+  OutboxEventList,
   OutboxEventStatus,
+  OutboxEventSummary,
+  OutboxStatusFilter,
   ReconciliationReport,
 } from './models';
 
@@ -25,7 +30,10 @@ export type {
   AccountDiscrepancy,
   AuditEvent,
   OutboxEvent,
+  OutboxEventList,
   OutboxEventStatus,
+  OutboxEventSummary,
+  OutboxStatusFilter,
   ReconciliationReport,
 };
 
@@ -71,6 +79,16 @@ export class ApiService {
   reconcile(): Observable<ReconciliationReport> {
     return this.http.get<ReconciliationReport>(
       buildReconcileUrl(this.base),
+      { headers: this.adminHeaders() },
+    );
+  }
+
+  listOutbox(
+    status: OutboxStatusFilter = 'DEAD_LETTER',
+    limit: number = DEFAULT_OUTBOX_LIMIT,
+  ): Observable<OutboxEventList> {
+    return this.http.get<OutboxEventList>(
+      buildOutboxListUrl(this.base, status, limit),
       { headers: this.adminHeaders() },
     );
   }

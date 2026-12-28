@@ -287,6 +287,66 @@ paths:
               schema:
                 $ref: '#/components/schemas/ApiError'
 
+  /api/v1/admin/outbox:
+    get:
+      summary: List outbox event summaries ordered newest first
+      description: |
+        Returns safe operational summaries of outbox events ordered deterministically by
+        `created_at DESC, id DESC`. Raw event payloads and credentials are omitted, and
+        `lastError` values are collapsed to a single line and truncated to 500 characters.
+      operationId: listOutboxEvents
+      security:
+        - ApiKeyAuth: []
+      parameters:
+        - name: status
+          in: query
+          required: false
+          description: Optional strict status filter matching `OutboxEventStatus`.
+          schema:
+            type: string
+            enum: [PENDING, SENT, FAILED, DEAD_LETTER]
+        - name: limit
+          in: query
+          required: false
+          description: Maximum number of events to return (default `50`, allowed range `1..200`).
+          schema:
+            type: integer
+            format: int32
+            minimum: 1
+            maximum: 200
+            default: 50
+      responses:
+        '200':
+          description: Outbox event summary list
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OutboxEventListDto'
+        '400':
+          description: Invalid status filter or limit parameter
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '401':
+          description: Missing or blank X-Admin-Api-Key header
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '403':
+          description: Invalid X-Admin-Api-Key header
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '503':
+          description: Admin authentication is not configured (fail-closed)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+
   /api/v1/admin/outbox/{id}/replay:
     post:
       summary: Replay a dead-letter outbox event back to PENDING
@@ -667,3 +727,67 @@ components:
         createdAtIso:
           type: string
           format: date-time
+
+    OutboxEventSummaryDto:
+      type: object
+      required:
+        - id
+        - aggregateType
+        - aggregateId
+        - eventType
+        - status
+        - attempts
+        - maxAttempts
+        - nextAttemptAtIso
+        - createdAtIso
+        - updatedAtIso
+      properties:
+        id:
+          type: string
+          format: uuid
+        aggregateType:
+          type: string
+        aggregateId:
+          type: string
+          format: uuid
+        eventType:
+          type: string
+        status:
+          type: string
+          enum: [PENDING, SENT, FAILED, DEAD_LETTER]
+        attempts:
+          type: integer
+          format: int32
+        maxAttempts:
+          type: integer
+          format: int32
+        nextAttemptAtIso:
+          type: string
+          format: date-time
+        lastError:
+          type: string
+          nullable: true
+        createdAtIso:
+          type: string
+          format: date-time
+        updatedAtIso:
+          type: string
+          format: date-time
+
+    OutboxEventListDto:
+      type: object
+      required: [events, limit]
+      properties:
+        events:
+          type: array
+          items:
+            $ref: '#/components/schemas/OutboxEventSummaryDto'
+        statusFilter:
+          type: string
+          enum: [PENDING, SENT, FAILED, DEAD_LETTER]
+          nullable: true
+        limit:
+          type: integer
+          format: int32
+          minimum: 1
+          maximum: 200

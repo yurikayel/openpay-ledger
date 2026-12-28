@@ -1,13 +1,23 @@
 import { Component, OnInit, inject } from '@angular/core';
 import { CommonModule } from '@angular/common';
+import { firstValueFrom } from 'rxjs';
 import {
   Account,
   ApiService,
   AuditEvent,
-  OutboxEvent,
+  OutboxEventSummary,
+  OutboxStatusFilter,
   ReconciliationReport,
 } from './api.service';
-import { extractErrorMessage, formatCents, isValidUuid } from './admin-client';
+import {
+  OUTBOX_STATUS_OPTIONS,
+  canReplayOutboxEvent,
+  extractErrorMessage,
+  formatCents,
+  getOutboxEmptyMessage,
+  isValidUuid,
+} from './admin-client';
+import { OutboxController } from './outbox-controller';
 
 @Component({
   selector: 'app-root',
@@ -91,26 +101,102 @@ import { extractErrorMessage, formatCents, isValidUuid } from './admin-client';
       </section>
 
       <section class="panel">
-        <h2>Replay Outbox DLQ</h2>
-        <p class="muted">Requeue a <code>DEAD_LETTER</code> outbox event back to <code>PENDING</code> by UUID.</p>
-        <div class="controls-row">
-          <input
-            type="text"
-            autocomplete="off"
-            name="replayEventId"
-            placeholder="Outbox event UUID"
-            [value]="replayEventId"
-            (input)="onReplayEventIdInput($event)"
-            (keydown.enter)="replayDlq()"
-          />
-          <button (click)="replayDlq()" [disabled]="replaying">
-            {{ replaying ? 'Replaying…' : 'Replay DLQ' }}
-          </button>
+        <div class="panel-header">
+          <h2>Outbox &amp; DLQ</h2>
+          <div class="inline-actions">
+            <label class="sr-only" for="outboxStatusFilter">Outbox status filter</label>
+            <select
+              id="outboxStatusFilter"
+              name="outboxStatusFilter"
+              [value]="outbox.statusFilter"
+              (change)="onOutboxFilterChange($event)"
+              [disabled]="outbox.loading"
+            >
+              <option *ngFor="let opt of statusOptions" [value]="opt">{{ opt }}</option>
+            </select>
+            <button (click)="outbox.load()" class="secondary" [disabled]="outbox.loading">
+              {{ outbox.loading ? 'Loading…' : 'Refresh' }}
+            </button>
+          </div>
         </div>
-        <p class="error" *ngIf="replayError">{{ replayError }}</p>
-        <p class="success" *ngIf="replayedEvent as ev">
+        <p class="muted">
+          Inspect outbox deliveries and requeue <code>DEAD_LETTER</code> events back to <code>PENDING</code>.
+          Payloads are omitted from list responses.
+        </p>
+        <p class="error" *ngIf="outbox.error">{{ outbox.error }}</p>
+        <p class="error" *ngIf="outbox.replayError">{{ outbox.replayError }}</p>
+        <p class="success" *ngIf="outbox.replayedEvent as ev">
           Requeued <code>{{ ev.id }}</code> → <strong>{{ ev.status }}</strong> (attempts: {{ ev.attempts }}/{{ ev.maxAttempts }})
         </p>
+        <p class="muted" *ngIf="!outbox.hasLoaded && !outbox.loading && !outbox.error">
+          Apply an <code>X-Admin-Api-Key</code> above or click <strong>Refresh</strong> to load outbox events.
+        </p>
+        <p *ngIf="outbox.loading">Loading outbox events…</p>
+        <p class="muted" *ngIf="outbox.hasLoaded && !outbox.loading && outbox.events.length === 0">
+          {{ emptyOutboxMessage }}
+        </p>
+        <div class="table-wrap" *ngIf="outbox.events.length > 0">
+          <table>
+            <thead>
+              <tr>
+                <th>Event ID</th>
+                <th>Type</th>
+                <th>Aggregate</th>
+                <th>Status</th>
+                <th>Attempts</th>
+                <th>Last Error</th>
+                <th>Created</th>
+                <th></th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr *ngFor="let ev of outbox.events">
+                <td><code [title]="ev.id">{{ shortId(ev.id) }}</code></td>
+                <td>{{ ev.eventType }}</td>
+                <td><code [title]="ev.aggregateId">{{ shortId(ev.aggregateId) }}</code></td>
+                <td>
+                  <span
+                    class="badge"
+                    [class.badge-ok]="ev.status === 'SENT'"
+                    [class.badge-error]="ev.status === 'DEAD_LETTER'"
+                    [class.badge-warn]="ev.status === 'FAILED'"
+                    [class.badge-neutral]="ev.status === 'PENDING'"
+                  >{{ ev.status }}</span>
+                </td>
+                <td>{{ ev.attempts }}/{{ ev.maxAttempts }}</td>
+                <td class="cell-error" [title]="ev.lastError ?? ''">{{ ev.lastError ?? '—' }}</td>
+                <td class="cell-nowrap">{{ ev.createdAtIso }}</td>
+                <td>
+                  <button
+                    *ngIf="canReplay(ev)"
+                    class="btn-sm"
+                    (click)="outbox.replayRow(ev)"
+                    [disabled]="outbox.replayingId !== null"
+                  >
+                    {{ outbox.replayingId === ev.id ? 'Replaying…' : 'Replay' }}
+                  </button>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="replay-fallback">
+          <p class="muted">Manual replay by UUID</p>
+          <div class="controls-row">
+            <input
+              type="text"
+              autocomplete="off"
+              name="replayEventId"
+              placeholder="Outbox event UUID"
+              [value]="replayEventId"
+              (input)="onReplayEventIdInput($event)"
+              (keydown.enter)="replayDlq()"
+            />
+            <button (click)="replayDlq()" class="secondary" [disabled]="outbox.replayingId !== null">
+              {{ outbox.replayingId === replayEventId.trim() && replayEventId.trim() ? 'Replaying…' : 'Replay UUID' }}
+            </button>
+          </div>
+        </div>
       </section>
 
       <h2>Accounts</h2>
@@ -154,6 +240,14 @@ import { extractErrorMessage, formatCents, isValidUuid } from './admin-client';
 })
 export class AppComponent implements OnInit {
   private api = inject(ApiService);
+  readonly statusOptions = OUTBOX_STATUS_OPTIONS;
+  readonly outbox = new OutboxController({
+    listOutbox: (status, limit) => firstValueFrom(this.api.listOutbox(status, limit)),
+    replayOutboxEvent: (id) => firstValueFrom(this.api.replayOutboxEvent(id)),
+    refreshReconcile: () => this.runReconcile(),
+    refreshAudit: () => this.loadAudit(),
+  });
+
   accounts: Account[] = [];
   audit: AuditEvent[] = [];
   error = '';
@@ -166,12 +260,13 @@ export class AppComponent implements OnInit {
   reconciliation: ReconciliationReport | null = null;
 
   replayEventId = '';
-  replaying = false;
-  replayError = '';
-  replayedEvent: OutboxEvent | null = null;
 
   get hasApiKey(): boolean {
     return this.api.hasAdminApiKey();
+  }
+
+  get emptyOutboxMessage(): string {
+    return getOutboxEmptyMessage(this.outbox.statusFilter);
   }
 
   ngOnInit(): void {
@@ -187,12 +282,18 @@ export class AppComponent implements OnInit {
     this.apiKeyInput = '';
     this.error = '';
     this.reconcileError = '';
-    this.replayError = '';
+    this.outbox.clearMessages();
+    void this.outbox.load();
   }
 
   clearApiKey(): void {
     this.api.clearAdminApiKey();
     this.apiKeyInput = '';
+  }
+
+  onOutboxFilterChange(event: Event): void {
+    const value = (event.target as HTMLSelectElement).value as OutboxStatusFilter;
+    void this.outbox.setFilter(value);
   }
 
   onReplayEventIdInput(event: Event): void {
@@ -213,6 +314,9 @@ export class AppComponent implements OnInit {
       },
     });
     this.loadAudit();
+    if (this.hasApiKey || this.outbox.hasLoaded) {
+      void this.outbox.load();
+    }
   }
 
   loadAudit(): void {
@@ -239,24 +343,36 @@ export class AppComponent implements OnInit {
 
   replayDlq(): void {
     const trimmed = this.replayEventId.trim();
-    this.replayError = '';
-    this.replayedEvent = null;
+    this.outbox.replayError = '';
+    this.outbox.replayedEvent = null;
     if (!isValidUuid(trimmed)) {
-      this.replayError = 'Enter a valid outbox event UUID.';
+      this.outbox.replayError = 'Enter a valid outbox event UUID.';
       return;
     }
-    this.replaying = true;
+    this.outbox.replayingId = trimmed;
     this.api.replayOutboxEvent(trimmed).subscribe({
       next: (event) => {
-        this.replayedEvent = event;
-        this.replaying = false;
+        this.outbox.replayedEvent = event;
+        this.outbox.replayingId = null;
+        this.runReconcile();
         this.loadAudit();
+        if (this.outbox.hasLoaded) {
+          void this.outbox.load();
+        }
       },
       error: (e) => {
-        this.replayError = extractErrorMessage(e, 'DLQ replay failed');
-        this.replaying = false;
+        this.outbox.replayError = extractErrorMessage(e, 'DLQ replay failed');
+        this.outbox.replayingId = null;
       },
     });
+  }
+
+  canReplay(event: OutboxEventSummary): boolean {
+    return canReplayOutboxEvent(event);
+  }
+
+  shortId(id: string): string {
+    return id.length > 8 ? id.slice(0, 8) : id;
   }
 
   toggle(account: Account): void {

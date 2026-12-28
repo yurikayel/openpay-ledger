@@ -1,20 +1,28 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import adminClient from '../dist/out-tsc/spec/admin-client.js';
+import outboxControllerMod from '../dist/out-tsc/spec/outbox-controller.js';
 
 const {
   ADMIN_API_KEY_HEADER,
   AdminApiKeyStore,
+  DEFAULT_OUTBOX_LIMIT,
+  OUTBOX_STATUS_OPTIONS,
   buildAccountStatusUrl,
   buildAccountsUrl,
   buildAdminHeaders,
   buildAuditUrl,
+  buildOutboxListUrl,
   buildOutboxReplayUrl,
   buildReconcileUrl,
+  canReplayOutboxEvent,
   extractErrorMessage,
   formatCents,
+  getOutboxEmptyMessage,
   isValidUuid,
 } = adminClient;
+
+const { OutboxController } = outboxControllerMod;
 
 describe('AdminApiKeyStore (in-memory only)', () => {
   it('starts empty and trims keys on set', () => {
@@ -96,6 +104,171 @@ describe('URL builders', () => {
       buildOutboxReplayUrl(base, 'id/with space'),
       'http://localhost:8080/api/v1/admin/outbox/id%2Fwith%20space/replay',
     );
+    assert.equal(
+      buildOutboxListUrl(base),
+      `http://localhost:8080/api/v1/admin/outbox?status=DEAD_LETTER&limit=${DEFAULT_OUTBOX_LIMIT}`,
+    );
+    assert.equal(
+      buildOutboxListUrl(base, 'FAILED', 25),
+      'http://localhost:8080/api/v1/admin/outbox?status=FAILED&limit=25',
+    );
+    assert.equal(
+      buildOutboxListUrl(base, 'ALL', 999),
+      'http://localhost:8080/api/v1/admin/outbox?limit=200',
+    );
+    assert.equal(
+      buildOutboxListUrl(base, 'PENDING', -3),
+      'http://localhost:8080/api/v1/admin/outbox?status=PENDING&limit=1',
+    );
+  });
+});
+
+describe('OutboxController (listing, filter, empty state, and replay flow)', () => {
+  const sampleDlq = {
+    id: '11111111-2222-3333-4444-555555555555',
+    aggregateType: 'payment',
+    aggregateId: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
+    eventType: 'payment.completed',
+    status: 'DEAD_LETTER',
+    attempts: 5,
+    maxAttempts: 5,
+    nextAttemptAtIso: '2026-05-01T10:00:00Z',
+    lastError: '502 Bad Gateway',
+    createdAtIso: '2026-05-01T09:50:00Z',
+    updatedAtIso: '2026-05-01T10:00:00Z',
+  };
+
+  const samplePending = {
+    ...sampleDlq,
+    id: '22222222-3333-4444-5555-666666666666',
+    status: 'PENDING',
+    attempts: 0,
+    lastError: null,
+  };
+
+  it('exposes real status filter options and empty messages', () => {
+    assert.deepEqual(OUTBOX_STATUS_OPTIONS, ['DEAD_LETTER', 'FAILED', 'PENDING', 'SENT', 'ALL']);
+    assert.equal(canReplayOutboxEvent(sampleDlq), true);
+    assert.equal(canReplayOutboxEvent(samplePending), false);
+    assert.equal(getOutboxEmptyMessage('DEAD_LETTER'), 'No outbox events with status DEAD_LETTER.');
+    assert.equal(getOutboxEmptyMessage('ALL'), 'No outbox events found.');
+  });
+
+  it('loads DEAD_LETTER events by default and supports changing status filter to empty state', async () => {
+    const calls = [];
+    const controller = new OutboxController({
+      async listOutbox(status, limit) {
+        calls.push([status, limit]);
+        return status === 'DEAD_LETTER'
+          ? { events: [sampleDlq], statusFilter: status, limit }
+          : { events: [], statusFilter: status, limit };
+      },
+      async replayOutboxEvent() {
+        throw new Error('should not replay');
+      },
+      refreshReconcile() {},
+      refreshAudit() {},
+    });
+
+    await controller.load();
+    assert.equal(controller.hasLoaded, true);
+    assert.equal(controller.loading, false);
+    assert.equal(controller.events.length, 1);
+    assert.deepEqual(calls, [['DEAD_LETTER', DEFAULT_OUTBOX_LIMIT]]);
+
+    await controller.setFilter('FAILED');
+    assert.equal(controller.statusFilter, 'FAILED');
+    assert.deepEqual(controller.events, []);
+    assert.equal(controller.error, '');
+    assert.deepEqual(calls, [
+      ['DEAD_LETTER', DEFAULT_OUTBOX_LIMIT],
+      ['FAILED', DEFAULT_OUTBOX_LIMIT],
+    ]);
+  });
+
+  it('surfaces error message cleanly when listOutbox fails', async () => {
+    const controller = new OutboxController({
+      async listOutbox() {
+        throw { status: 401, error: { error: 'Missing X-Admin-Api-Key header' } };
+      },
+      async replayOutboxEvent() {
+        throw new Error('should not replay');
+      },
+      refreshReconcile() {},
+      refreshAudit() {},
+    });
+
+    await controller.load();
+    assert.equal(controller.loading, false);
+    assert.equal(controller.error, 'HTTP 401: Missing X-Admin-Api-Key header');
+  });
+
+  it('replays DEAD_LETTER row, refreshes list, reconcile, and audit, and ignores non-DLQ rows', async () => {
+    const listCalls = [];
+    const replayCalls = [];
+    let reconcileRefreshes = 0;
+    let auditRefreshes = 0;
+
+    const controller = new OutboxController({
+      async listOutbox(status, limit) {
+        listCalls.push([status, limit]);
+        const events = replayCalls.length === 0 ? [sampleDlq] : [];
+        return { events, statusFilter: status, limit };
+      },
+      async replayOutboxEvent(id) {
+        replayCalls.push(id);
+        return {
+          ...sampleDlq,
+          id,
+          payload: '{}',
+          status: 'PENDING',
+          attempts: 0,
+          lastError: null,
+        };
+      },
+      refreshReconcile() {
+        reconcileRefreshes += 1;
+      },
+      refreshAudit() {
+        auditRefreshes += 1;
+      },
+    });
+
+    await controller.load();
+    await controller.replayRow(samplePending);
+    assert.deepEqual(replayCalls, []);
+
+    await controller.replayRow(sampleDlq);
+    assert.deepEqual(replayCalls, [sampleDlq.id]);
+    assert.equal(controller.replayingId, null);
+    assert.equal(controller.replayedEvent?.status, 'PENDING');
+    assert.equal(reconcileRefreshes, 1);
+    assert.equal(auditRefreshes, 1);
+    assert.equal(listCalls.length, 2);
+    assert.deepEqual(controller.events, []);
+  });
+
+  it('preserves existing list and sets replayError when replay fails', async () => {
+    let reconcileRefreshes = 0;
+    const controller = new OutboxController({
+      async listOutbox(status, limit) {
+        return { events: [sampleDlq], statusFilter: status, limit };
+      },
+      async replayOutboxEvent() {
+        throw { status: 409, error: { error: 'Event is no longer DEAD_LETTER' } };
+      },
+      refreshReconcile() {
+        reconcileRefreshes += 1;
+      },
+      refreshAudit() {},
+    });
+
+    await controller.load();
+    await controller.replayRow(sampleDlq);
+    assert.equal(controller.replayingId, null);
+    assert.equal(controller.replayError, 'HTTP 409: Event is no longer DEAD_LETTER');
+    assert.equal(reconcileRefreshes, 0);
+    assert.equal(controller.events.length, 1);
   });
 });
 

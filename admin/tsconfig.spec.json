@@ -10,6 +10,7 @@
   },
   "files": [
     "src/app/models.ts",
-    "src/app/admin-client.ts"
+    "src/app/admin-client.ts",
+    "src/app/outbox-controller.ts"
   ]
 }

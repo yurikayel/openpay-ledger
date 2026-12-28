@@ -1,4 +1,15 @@
+import type { OutboxEventStatus, OutboxStatusFilter } from './models';
+
 export const ADMIN_API_KEY_HEADER = 'X-Admin-Api-Key';
+export const DEFAULT_OUTBOX_LIMIT = 50;
+export const MAX_OUTBOX_LIMIT = 200;
+export const OUTBOX_STATUS_OPTIONS: readonly OutboxStatusFilter[] = [
+  'DEAD_LETTER',
+  'FAILED',
+  'PENDING',
+  'SENT',
+  'ALL',
+];
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -54,8 +65,32 @@ export function buildReconcileUrl(baseUrl: string): string {
   return `${normalizeBaseUrl(baseUrl)}/api/v1/admin/reconcile`;
 }
 
+export function buildOutboxListUrl(
+  baseUrl: string,
+  status: OutboxStatusFilter = 'DEAD_LETTER',
+  limit: number = DEFAULT_OUTBOX_LIMIT,
+): string {
+  const safeLimit = Math.min(MAX_OUTBOX_LIMIT, Math.max(1, Math.trunc(limit) || DEFAULT_OUTBOX_LIMIT));
+  const params = new URLSearchParams();
+  if (status !== 'ALL') {
+    params.set('status', status);
+  }
+  params.set('limit', String(safeLimit));
+  return `${normalizeBaseUrl(baseUrl)}/api/v1/admin/outbox?${params.toString()}`;
+}
+
 export function buildOutboxReplayUrl(baseUrl: string, eventId: string): string {
   return `${normalizeBaseUrl(baseUrl)}/api/v1/admin/outbox/${encodeURIComponent(eventId.trim())}/replay`;
+}
+
+export function canReplayOutboxEvent(event: { status: OutboxEventStatus }): boolean {
+  return event.status === 'DEAD_LETTER';
+}
+
+export function getOutboxEmptyMessage(status: OutboxStatusFilter): string {
+  return status === 'ALL'
+    ? 'No outbox events found.'
+    : `No outbox events with status ${status}.`;
 }
 
 export function isValidUuid(value: string | null | undefined): boolean {

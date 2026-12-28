@@ -3,6 +3,8 @@ package com.openpay.ledger.backend.routes
 import com.openpay.ledger.backend.ApiError
 import com.openpay.ledger.backend.model.BlockAccountRequest
 import com.openpay.ledger.backend.model.HealthResponseDto
+import com.openpay.ledger.backend.model.OutboxEventListDto
+import com.openpay.ledger.backend.model.OutboxEventStatus
 import com.openpay.ledger.backend.model.PaymentRequestDto
 import com.openpay.ledger.backend.observability.LedgerMetrics
 import com.openpay.ledger.backend.repo.AccountRepository
@@ -110,6 +112,16 @@ fun Route.configureAdminRoutes(
         call.authorizeAdmin(adminAuthConfig) ?: return@get
         call.respond(HttpStatusCode.OK, ledger.reconcile())
     }
+    get("/api/v1/admin/outbox") {
+        call.authorizeAdmin(adminAuthConfig) ?: return@get
+        val statusFilter = parseOutboxStatusParam(call.request.queryParameters.getAll("status"))
+        val limit = parseOutboxLimitParam(call.request.queryParameters.getAll("limit"))
+        val events = outbox.listSummaries(status = statusFilter, limit = limit)
+        call.respond(
+            HttpStatusCode.OK,
+            OutboxEventListDto(events = events, statusFilter = statusFilter, limit = limit),
+        )
+    }
     post("/api/v1/admin/outbox/{id}/replay") {
         val actor = call.authorizeAdmin(adminAuthConfig) ?: return@post
         val id = call.parameters["id"]
@@ -128,4 +140,30 @@ fun Route.configureAdminRoutes(
                 )
         }
     }
+}
+
+private val ALLOWED_OUTBOX_STATUSES = OutboxEventStatus.entries.associateBy { it.name }
+
+private fun parseOutboxStatusParam(values: List<String>?): OutboxEventStatus? {
+    if (values == null) return null
+    require(values.size == 1) { "status parameter must be specified at most once" }
+    val raw = values.single()
+    return ALLOWED_OUTBOX_STATUSES[raw]
+        ?: throw IllegalArgumentException(
+            "Invalid status '$raw'; allowed values: ${ALLOWED_OUTBOX_STATUSES.keys.joinToString(", ")}",
+        )
+}
+
+private fun parseOutboxLimitParam(values: List<String>?): Int {
+    if (values == null) return OutboxRepository.DEFAULT_LIST_LIMIT
+    require(values.size == 1) { "limit parameter must be specified at most once" }
+    val raw = values.single()
+    val parsed = raw.toIntOrNull()
+        ?: throw IllegalArgumentException(
+            "Invalid limit '$raw'; must be an integer between 1 and ${OutboxRepository.MAX_LIST_LIMIT}",
+        )
+    require(parsed in 1..OutboxRepository.MAX_LIST_LIMIT) {
+        "limit must be between 1 and ${OutboxRepository.MAX_LIST_LIMIT}"
+    }
+    return parsed
 }

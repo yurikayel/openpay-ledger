@@ -9,13 +9,17 @@ Formal schema: [openapi.yaml](./openapi.yaml)
 | Method | Path | Headers | Notes |
 | --- | --- | --- | --- |
 | `GET` | `/health` | — | Executes `SELECT 1`; returns `200` `{"status":"ok","database":"up"}` or `503` `{"status":"degraded","database":"down"}` |
+| `GET` | `/metrics` | — | Prometheus text exposition format (`0.0.4`) with JVM/Ktor and OpenPay business metrics (`openpay_payments_total`, `openpay_credits_total`, `openpay_outbox_pending`, `openpay_outbox_dlq`, `openpay_outbox_replayed_total`) |
 | `GET` | `/api/v1/accounts` | — | Lists accounts (`AccountDto[]`), including system contra-accounts |
 | `GET` | `/api/v1/accounts/{id}` | — | Single account or `404` |
 | `GET` | `/api/v1/accounts/{id}/statement` | — | Transactions newest first (`TransactionDto[]`) |
 | `GET` | `/api/v1/accounts/{id}/journal` | — | Append-only double-entry journal entries and debit/credit totals (`AccountJournalDto`) or `404` |
-| `POST` | `/api/v1/payments` | `Idempotency-Key` (optional; falls back to body `idempotencyKey`) | Atomic conditional debit (`amountCents > 0`) + transaction insert + balanced `journal_entries`/`ledger_lines` insert (`SUM(DEBIT) == SUM(CREDIT)`) + `outbox_events` insert; `400` on validation/insufficient funds/blocked/missing account, `409` on idempotency key payload mismatch |
-| `PATCH` | `/api/v1/accounts/{id}/status` | — | Block/unblock account + audit trail |
+| `POST` | `/api/v1/payments` | `Idempotency-Key` (optional; falls back to body `idempotencyKey`), `X-Request-Id` (optional) | Atomic conditional debit (`amountCents > 0`) + transaction insert + balanced `journal_entries`/`ledger_lines` insert (`SUM(DEBIT) == SUM(CREDIT)`) + `outbox_events` insert; `400` on validation/insufficient funds/blocked/missing account, `409` on idempotency key payload mismatch |
+| `PATCH` | `/api/v1/accounts/{id}/status` | `X-Admin-Api-Key` (required when configured; fail-closed `503`), `X-Admin-Actor` (optional) | Block/unblock account + audit trail (`401` missing/blank key, `403` invalid key, `503` unconfigured) |
 | `GET` | `/api/v1/audit` | — | Audit events newest first (`AuditEventDto[]`) |
+| `GET` | `/api/v1/admin/reconcile` | `X-Admin-Api-Key` (required when configured; fail-closed `503`) | Reconciles `accounts.balance` against `ledger_lines` and global debit/credit totals (`ReconciliationReportDto`) |
+| `GET` | `/api/v1/admin/outbox` | `X-Admin-Api-Key` (required when configured; fail-closed `503`) | Lists safe outbox summaries (`OutboxEventListDto`, omitting raw `payload` and truncating `lastError` to 500 chars), ordered `created_at DESC, id DESC`; optional query params `status` (`PENDING`, `SENT`, `FAILED`, `DEAD_LETTER`) and `limit` (`1..200`, default `50`), returning `400` on invalid values |
+| `POST` | `/api/v1/admin/outbox/{id}/replay` | `X-Admin-Api-Key` (required when configured; fail-closed `503`), `X-Admin-Actor` (optional) | Atomically requeues a `DEAD_LETTER` outbox event to `PENDING` (`attempts = 0`, `last_error = null`), writes an `OUTBOX_REPLAY` audit event, and increments `openpay_outbox_replayed_total` (`404` unknown id, `409` non-`DEAD_LETTER`) |
 
 ## Outbox & Webhook Contracts
 
