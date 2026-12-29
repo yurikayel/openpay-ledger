@@ -21,6 +21,10 @@ h2 = "2.3.232"
 lettuce = "6.5.5.RELEASE"
 netty = "4.1.118.Final"
 junit = "4.13.2"
+junitJupiter = "5.11.4"
+junitPlatform = "1.11.4"
+mockk = "1.13.17"
+testcontainers = "1.21.4"
 
 minSdk = "24"
 targetSdk = "35"
@@ -83,6 +87,11 @@ lettuce-core = { group = "io.lettuce", name = "lettuce-core", version.ref = "let
 netty-bom = { group = "io.netty", name = "netty-bom", version.ref = "netty" }
 
 junit = { module = "junit:junit", version.ref = "junit" }
+junit-jupiter = { group = "org.junit.jupiter", name = "junit-jupiter", version.ref = "junitJupiter" }
+junit-platform-launcher = { group = "org.junit.platform", name = "junit-platform-launcher", version.ref = "junitPlatform" }
+mockk = { group = "io.mockk", name = "mockk", version.ref = "mockk" }
+testcontainers-postgresql = { group = "org.testcontainers", name = "postgresql", version.ref = "testcontainers" }
+testcontainers-junit-jupiter = { group = "org.testcontainers", name = "junit-jupiter", version.ref = "testcontainers" }
 
 [plugins]
 android-application = { id = "com.android.application", version.ref = "agp" }

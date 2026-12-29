@@ -15,7 +15,7 @@ import com.openpay.ledger.backend.repo.SystemAccounts
 import org.jetbrains.exposed.sql.insert
 import org.jetbrains.exposed.sql.selectAll
 import org.jetbrains.exposed.sql.transactions.transaction
-import org.junit.Assume.assumeTrue
+import org.junit.jupiter.api.Assumptions.assumeTrue
 import java.time.OffsetDateTime
 import java.util.UUID
 import kotlin.test.Test
@@ -27,8 +27,8 @@ class FlywayMigrationTest {
     @Test
     fun flywayAppliesV1ToV3AndImmutabilityTriggersBlockMutation() {
         assumeTrue(
-            "Skipping Flyway PostgreSQL verification when OPENPAY_TEST_JDBC_URL is not PostgreSQL",
             TestDatabase.isExternalPostgreSql(),
+            "Skipping Flyway PostgreSQL verification when OPENPAY_TEST_JDBC_URL is not PostgreSQL",
         )
         TestDatabase.connectAndReset(
             "openpay_flyway",
