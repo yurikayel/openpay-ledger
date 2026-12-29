@@ -1,8 +1,8 @@
 body { font-family: system-ui, sans-serif; margin: 0; background: #0f172a; color: #e2e8f0; }
-main { max-width: 960px; margin: 0 auto; padding: 24px; }
+main { max-width: 1180px; margin: 0 auto; padding: 24px; }
 h2 { margin-top: 0; }
 table { width: 100%; border-collapse: collapse; margin-top: 16px; margin-bottom: 24px; }
-th, td { border-bottom: 1px solid #334155; padding: 10px; text-align: left; }
+th, td { border-bottom: 1px solid #334155; padding: 8px; text-align: left; }
 button { background: #2563eb; color: white; border: none; padding: 6px 12px; border-radius: 6px; cursor: pointer; }
 button:disabled { opacity: 0.55; cursor: not-allowed; }
 button.secondary { background: #475569; }
@@ -22,9 +22,19 @@ code { background: #1e293b; padding: 1px 5px; border-radius: 4px; font-size: 0.9
 .controls-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 10px; }
 .report-summary { margin-top: 12px; }
 .table-wrap { overflow-x: auto; }
-.cell-error { max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.outbox-table { font-size: 0.9em; }
+.cell-error { max-width: 200px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cell-nowrap { white-space: nowrap; font-size: 0.85em; }
-.btn-sm { padding: 4px 10px; font-size: 0.85em; }
+.cell-actions { width: 1%; white-space: nowrap; text-align: right; }
+.btn-sm { padding: 4px 10px; font-size: 0.85em; white-space: nowrap; }
+.bff-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; margin-top: 12px; }
+.bff-card { background: #0f172a; border: 1px solid #334155; border-radius: 6px; padding: 12px; }
+.bff-card h3 { margin: 0 0 6px 0; font-size: 0.82em; text-transform: uppercase; letter-spacing: 0.04em; color: #94a3b8; }
+.bff-value { font-size: 1.05em; font-weight: 600; margin: 0 0 4px 0; }
+.bff-sub { font-size: 0.85em; color: #cbd5e1; margin: 0; }
+.bff-counts { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; font-size: 0.8em; }
+.warning-banner { background: #451a03; border: 1px solid #92400e; color: #fde68a; border-radius: 6px; padding: 8px 12px; margin-top: 10px; font-size: 0.9em; }
+.account-select { max-width: 240px; }
 .replay-fallback { margin-top: 14px; padding-top: 12px; border-top: 1px solid #334155; }
 .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); border: 0; }
 .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 0.8em; font-weight: 600; }

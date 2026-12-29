@@ -1,6 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import adminClient from '../dist/out-tsc/spec/admin-client.js';
+import bffControllerMod from '../dist/out-tsc/spec/bff-controller.js';
 import outboxControllerMod from '../dist/out-tsc/spec/outbox-controller.js';
 import refundControllerMod from '../dist/out-tsc/spec/refund-controller.js';
 
@@ -9,12 +10,14 @@ const {
   IDEMPOTENCY_KEY_HEADER,
   AdminApiKeyStore,
   DEFAULT_AUDIT_LIMIT,
+  DEFAULT_BFF_OVERVIEW_LIMIT,
   DEFAULT_OUTBOX_LIMIT,
   OUTBOX_STATUS_OPTIONS,
   buildAccountStatusUrl,
   buildAccountsUrl,
   buildAdminHeaders,
   buildAuditUrl,
+  buildBffOverviewUrl,
   buildOutboxListUrl,
   buildOutboxReplayUrl,
   buildPaymentLookupUrl,
@@ -26,14 +29,18 @@ const {
   clampPageLimit,
   extractErrorMessage,
   extractHttpStatus,
+  formatBffErrorMessage,
   formatCents,
+  formatCompactTimestamp,
   formatRefundErrorMessage,
   generateIdempotencyKey,
   getOutboxEmptyMessage,
   isAdminAuthErrorStatus,
   isValidUuid,
+  parseCacheStatusHeader,
 } = adminClient;
 
+const { BffController } = bffControllerMod;
 const { OutboxController } = outboxControllerMod;
 const { RefundController } = refundControllerMod;
 
@@ -573,5 +580,157 @@ describe('RefundController (lookup, confirmation guard, happy path, REFUNDED gua
     assert.equal(controller.refundError, 'HTTP 409: Payment has already been refunded');
     assert.equal(controller.payment?.status, 'COMPLETED');
     assert.equal(refreshes, 0);
+  });
+});
+
+describe('BFF overview helpers and compact timestamp formatter', () => {
+  it('builds BFF overview URLs with normalized base, encoded id, and clamped limit', () => {
+    const base = 'http://localhost:8080///';
+    const id = ' 11111111-2222-3333-4444-555555555555 ';
+    assert.equal(
+      buildBffOverviewUrl(base, id),
+      'http://localhost:8080/api/v1/bff/accounts/11111111-2222-3333-4444-555555555555/overview',
+    );
+    assert.equal(
+      buildBffOverviewUrl(base, id, DEFAULT_BFF_OVERVIEW_LIMIT),
+      'http://localhost:8080/api/v1/bff/accounts/11111111-2222-3333-4444-555555555555/overview?limit=10',
+    );
+    assert.equal(
+      buildBffOverviewUrl(base, id, 250),
+      'http://localhost:8080/api/v1/bff/accounts/11111111-2222-3333-4444-555555555555/overview?limit=50',
+    );
+    assert.equal(
+      buildBffOverviewUrl(base, id, -4),
+      'http://localhost:8080/api/v1/bff/accounts/11111111-2222-3333-4444-555555555555/overview?limit=1',
+    );
+  });
+
+  it('parses X-Cache header safely and formats compact timestamps with fallback', () => {
+    assert.equal(parseCacheStatusHeader('HIT'), 'HIT');
+    assert.equal(parseCacheStatusHeader('  miss '), 'MISS');
+    assert.equal(parseCacheStatusHeader('BYPASS'), 'UNKNOWN');
+    assert.equal(parseCacheStatusHeader(null), 'UNKNOWN');
+    assert.equal(parseCacheStatusHeader(undefined), 'UNKNOWN');
+
+    assert.equal(formatCompactTimestamp('2026-12-29T13:34:21.926039-03:00'), '2026-12-29 13:34:21');
+    assert.equal(formatCompactTimestamp('2026-05-01T09:50:00Z'), '2026-05-01 09:50:00');
+    assert.equal(formatCompactTimestamp('custom-time'), 'custom-time');
+    assert.equal(formatCompactTimestamp('   '), '—');
+    assert.equal(formatCompactTimestamp(null), '—');
+
+    assert.equal(formatBffErrorMessage({ status: 400 }, 'Fallback'), 'HTTP 400: Invalid account ID or query parameter.');
+    assert.equal(formatBffErrorMessage({ status: 404 }, 'Fallback'), 'HTTP 404: Account not found.');
+    assert.equal(
+      formatBffErrorMessage({ status: 404, error: { error: 'Account missing' } }, 'Fallback'),
+      'HTTP 404: Account missing',
+    );
+  });
+});
+
+describe('BffController (happy path, X-Cache, partial degradation, and 400/404 errors)', () => {
+  const accountId = '22222222-2222-4222-8222-222222222202';
+  const completeOverview = {
+    account: {
+      id: accountId,
+      ownerName: 'Alice Demo',
+      email: 'alice@example.com',
+      balanceCents: 15000,
+      currency: 'BRL',
+      status: 'ACTIVE',
+    },
+    recentTransactions: [
+      {
+        id: '33333333-3333-4333-8333-333333333303',
+        accountId,
+        type: 'DEBIT',
+        amountCents: 2500,
+        counterparty: 'Bookshop',
+        createdAtIso: '2026-12-29T13:34:21Z',
+      },
+    ],
+    journalTotals: { debitTotalCents: 2500, creditTotalCents: 17500 },
+    outboxSummary: { totalEvents: 3, pendingCount: 1, failedCount: 0, sentCount: 1, deadLetterCount: 1 },
+    partial: false,
+    degradedSections: [],
+    limit: 10,
+  };
+
+  it('loads overview with X-Cache MISS then HIT and tracks state cleanly', async () => {
+    const cacheSequence = ['MISS', 'HIT'];
+    const calls = [];
+    const controller = new BffController({
+      async getAccountOverview(id, limit) {
+        calls.push([id, limit]);
+        return { overview: completeOverview, cacheStatus: cacheSequence.shift() };
+      },
+    });
+
+    await controller.load(`  ${accountId}  `);
+    assert.equal(controller.loading, false);
+    assert.equal(controller.error, '');
+    assert.equal(controller.cacheStatus, 'MISS');
+    assert.equal(controller.overview?.partial, false);
+    assert.equal(controller.overview?.recentTransactions.length, 1);
+
+    await controller.load();
+    assert.equal(controller.cacheStatus, 'HIT');
+    assert.deepEqual(calls, [
+      [accountId, DEFAULT_BFF_OVERVIEW_LIMIT],
+      [accountId, DEFAULT_BFF_OVERVIEW_LIMIT],
+    ]);
+  });
+
+  it('surfaces partial=true and degradedSections without failing', async () => {
+    const degraded = {
+      ...completeOverview,
+      journalTotals: null,
+      outboxSummary: null,
+      partial: true,
+      degradedSections: ['journal', 'outbox'],
+    };
+    const controller = new BffController({
+      async getAccountOverview() {
+        return { overview: degraded, cacheStatus: 'MISS' };
+      },
+    });
+
+    await controller.load(accountId);
+    assert.equal(controller.error, '');
+    assert.equal(controller.cacheStatus, 'MISS');
+    assert.equal(controller.overview?.partial, true);
+    assert.deepEqual(controller.overview?.degradedSections, ['journal', 'outbox']);
+    assert.equal(controller.overview?.journalTotals, null);
+    assert.equal(controller.overview?.outboxSummary, null);
+  });
+
+  it('rejects invalid UUID and clears stale state on 400/404 errors', async () => {
+    const outcomes = [
+      { overview: completeOverview, cacheStatus: 'HIT' },
+      new Error('unused'),
+    ];
+    let callIndex = 0;
+    const controller = new BffController({
+      async getAccountOverview() {
+        callIndex += 1;
+        if (callIndex === 1) return outcomes[0];
+        if (callIndex === 2) throw { status: 404, error: { error: 'Account not found' } };
+        throw { status: 400 };
+      },
+    });
+
+    await controller.load('not-a-uuid');
+    assert.equal(callIndex, 0);
+    assert.equal(controller.error, 'Enter a valid account UUID.');
+
+    await controller.load(accountId);
+    assert.equal(controller.cacheStatus, 'HIT');
+
+    await controller.load(accountId);
+    assert.equal(controller.overview, null);
+    assert.equal(controller.cacheStatus, null);
+    assert.equal(controller.error, 'HTTP 404: Account not found');
+
+    await controller.load(accountId);
+    assert.equal(controller.error, 'HTTP 400: Invalid account ID or query parameter.');
   });
 });

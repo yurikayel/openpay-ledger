@@ -1,4 +1,9 @@
-import type { AuditQueryOptions, OutboxEventStatus, OutboxStatusFilter } from './models';
+import type {
+  AuditQueryOptions,
+  BffCacheStatus,
+  OutboxEventStatus,
+  OutboxStatusFilter,
+} from './models';
 
 export const ADMIN_API_KEY_HEADER = 'X-Admin-Api-Key';
 export const IDEMPOTENCY_KEY_HEADER = 'Idempotency-Key';
@@ -6,6 +11,8 @@ export const DEFAULT_AUDIT_LIMIT = 50;
 export const MAX_AUDIT_LIMIT = 200;
 export const DEFAULT_OUTBOX_LIMIT = 50;
 export const MAX_OUTBOX_LIMIT = 200;
+export const DEFAULT_BFF_OVERVIEW_LIMIT = 10;
+export const MAX_BFF_OVERVIEW_LIMIT = 50;
 export const OUTBOX_STATUS_OPTIONS: readonly OutboxStatusFilter[] = [
   'DEAD_LETTER',
   'FAILED',
@@ -130,6 +137,27 @@ export function buildPaymentRefundUrl(baseUrl: string, paymentId: string): strin
   return `${normalizeBaseUrl(baseUrl)}/api/v1/payments/${encodeURIComponent(paymentId.trim())}/refund`;
 }
 
+export function buildBffOverviewUrl(
+  baseUrl: string,
+  accountId: string,
+  limit?: number,
+): string {
+  const path = `${normalizeBaseUrl(baseUrl)}/api/v1/bff/accounts/${encodeURIComponent(accountId.trim())}/overview`;
+  if (limit === undefined) {
+    return path;
+  }
+  const safeLimit = clampPageLimit(limit, DEFAULT_BFF_OVERVIEW_LIMIT, MAX_BFF_OVERVIEW_LIMIT);
+  return `${path}?limit=${safeLimit}`;
+}
+
+export function parseCacheStatusHeader(value: string | null | undefined): BffCacheStatus {
+  const normalized = (value ?? '').trim().toUpperCase();
+  if (normalized === 'HIT' || normalized === 'MISS') {
+    return normalized;
+  }
+  return 'UNKNOWN';
+}
+
 export function buildRefundHeaders(
   apiKey: string | null | undefined,
   idempotencyKey: string,
@@ -172,16 +200,42 @@ const ADMIN_HTTP_FALLBACK_MESSAGES: Readonly<Record<number, string>> = {
   503: 'HTTP 503: Admin authentication is not configured (fail-closed).',
 };
 
-export function formatRefundErrorMessage(err: unknown, fallback: string): string {
+const BFF_HTTP_FALLBACK_MESSAGES: Readonly<Record<number, string>> = {
+  400: 'HTTP 400: Invalid account ID or query parameter.',
+  404: 'HTTP 404: Account not found.',
+};
+
+function formatHttpFallbackError(
+  err: unknown,
+  fallback: string,
+  fallbackMessages: Readonly<Record<number, string>>,
+): string {
   const detailed = extractErrorMessage(err, '');
   if (detailed.startsWith('HTTP ')) {
     return detailed;
   }
   const status = extractHttpStatus(err);
-  if (status !== null && status in ADMIN_HTTP_FALLBACK_MESSAGES) {
-    return ADMIN_HTTP_FALLBACK_MESSAGES[status];
+  if (status !== null && status in fallbackMessages) {
+    return fallbackMessages[status];
   }
   return detailed || fallback;
+}
+
+export function formatRefundErrorMessage(err: unknown, fallback: string): string {
+  return formatHttpFallbackError(err, fallback, ADMIN_HTTP_FALLBACK_MESSAGES);
+}
+
+export function formatBffErrorMessage(err: unknown, fallback: string): string {
+  return formatHttpFallbackError(err, fallback, BFF_HTTP_FALLBACK_MESSAGES);
+}
+
+export function formatCompactTimestamp(iso: string | null | undefined): string {
+  const trimmed = (iso ?? '').trim();
+  if (!trimmed) {
+    return '—';
+  }
+  const match = /^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2}:\d{2})/.exec(trimmed);
+  return match ? `${match[1]} ${match[2]}` : trimmed;
 }
 
 export function canReplayOutboxEvent(event: { status: OutboxEventStatus }): boolean {

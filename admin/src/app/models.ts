@@ -98,3 +98,44 @@ export interface RefundResult {
   newBalanceCents: number;
   status: string;
 }
+
+export type BffCacheStatus = 'HIT' | 'MISS' | 'UNKNOWN';
+
+export type BffDegradedSection = 'statement' | 'journal' | 'outbox';
+
+export interface TransactionSummary {
+  id: string;
+  accountId: string;
+  type: string;
+  amountCents: number;
+  counterparty: string | null;
+  createdAtIso: string;
+}
+
+export interface AccountJournalTotals {
+  debitTotalCents: number;
+  creditTotalCents: number;
+}
+
+export interface AccountOutboxSummary {
+  totalEvents: number;
+  pendingCount: number;
+  failedCount: number;
+  sentCount: number;
+  deadLetterCount: number;
+}
+
+export interface AccountOverview {
+  account: Account;
+  recentTransactions: TransactionSummary[];
+  journalTotals?: AccountJournalTotals | null;
+  outboxSummary?: AccountOutboxSummary | null;
+  partial: boolean;
+  degradedSections: BffDegradedSection[];
+  limit: number;
+}
+
+export interface BffOverviewResponse {
+  overview: AccountOverview;
+  cacheStatus: BffCacheStatus;
+}

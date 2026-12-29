@@ -16,10 +16,12 @@ import {
   extractErrorMessage,
   extractHttpStatus,
   formatCents,
+  formatCompactTimestamp,
   getOutboxEmptyMessage,
   isAdminAuthErrorStatus,
   isValidUuid,
 } from './admin-client';
+import { BffController } from './bff-controller';
 import { OutboxController } from './outbox-controller';
 import { RefundController } from './refund-controller';
 
@@ -219,7 +221,7 @@ import { RefundController } from './refund-controller';
           {{ emptyOutboxMessage }}
         </p>
         <div class="table-wrap" *ngIf="outbox.events.length > 0">
-          <table>
+          <table class="outbox-table">
             <thead>
               <tr>
                 <th>Event ID</th>
@@ -229,7 +231,7 @@ import { RefundController } from './refund-controller';
                 <th>Attempts</th>
                 <th>Last Error</th>
                 <th>Created</th>
-                <th></th>
+                <th class="cell-actions">Action</th>
               </tr>
             </thead>
             <tbody>
@@ -248,8 +250,8 @@ import { RefundController } from './refund-controller';
                 </td>
                 <td>{{ ev.attempts }}/{{ ev.maxAttempts }}</td>
                 <td class="cell-error" [title]="ev.lastError ?? ''">{{ ev.lastError ?? '—' }}</td>
-                <td class="cell-nowrap">{{ ev.createdAtIso }}</td>
-                <td>
+                <td class="cell-nowrap" [title]="ev.createdAtIso">{{ formatTimestamp(ev.createdAtIso) }}</td>
+                <td class="cell-actions">
                   <button
                     *ngIf="canReplay(ev)"
                     class="btn-sm"
@@ -278,6 +280,110 @@ import { RefundController } from './refund-controller';
             <button (click)="replayDlq()" class="secondary" [disabled]="outbox.replayingId !== null">
               {{ outbox.replayingId === replayEventId.trim() && replayEventId.trim() ? 'Replaying…' : 'Replay UUID' }}
             </button>
+          </div>
+        </div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-header">
+          <h2>BFF Account Overview</h2>
+          <div class="inline-actions">
+            <span
+              *ngIf="bff.cacheStatus as cs"
+              class="badge"
+              [class.badge-ok]="cs === 'HIT'"
+              [class.badge-neutral]="cs !== 'HIT'"
+            >X-Cache: {{ cs }}</span>
+            <span
+              *ngIf="bff.overview as ov"
+              class="badge"
+              [class.badge-warn]="ov.partial"
+              [class.badge-ok]="!ov.partial"
+            >{{ ov.partial ? 'PARTIAL' : 'COMPLETE' }}</span>
+            <button
+              *ngIf="bff.overview"
+              (click)="bff.reset()"
+              class="secondary"
+              [disabled]="bff.loading"
+            >
+              Clear
+            </button>
+          </div>
+        </div>
+        <p class="muted">
+          Public read via <code>GET /api/v1/bff/accounts/&#123;id&#125;/overview</code> (no admin key required).
+          Aggregates account balance, ledger totals, recent statement count, and outbox status counts with short TTL cache.
+        </p>
+        <div class="controls-row">
+          <label class="sr-only" for="bffAccountSelect">Select account</label>
+          <select
+            id="bffAccountSelect"
+            name="bffAccountSelect"
+            class="account-select"
+            [value]="selectedBffAccountId"
+            (change)="onBffAccountSelect($event)"
+            [disabled]="bff.loading || accounts.length === 0"
+          >
+            <option value="">Select account…</option>
+            <option *ngFor="let a of accounts" [value]="a.id">{{ a.ownerName }} ({{ shortId(a.id) }})</option>
+          </select>
+          <input
+            type="text"
+            autocomplete="off"
+            name="bffAccountId"
+            placeholder="Account UUID"
+            [value]="bff.accountIdInput"
+            (input)="onBffAccountIdInput($event)"
+            (keydown.enter)="bff.load()"
+          />
+          <button (click)="bff.load()" [disabled]="bff.loading">
+            {{ bff.loading ? 'Loading…' : 'Load Overview' }}
+          </button>
+        </div>
+        <p class="error" *ngIf="bff.error">{{ bff.error }}</p>
+        <div *ngIf="bff.overview as ov" class="report-summary">
+          <div class="warning-banner" *ngIf="ov.partial">
+            Degraded response (<code>partial: true</code>). Unavailable sections:
+            <strong>{{ ov.degradedSections.join(', ') }}</strong>
+          </div>
+          <div class="bff-grid">
+            <div class="bff-card">
+              <h3>Balance</h3>
+              <p class="bff-value">{{ format(ov.account.balanceCents, ov.account.currency) }}</p>
+              <p class="bff-sub">{{ ov.account.ownerName }} · {{ ov.account.status }}</p>
+            </div>
+            <div class="bff-card">
+              <h3>Ledger Totals</h3>
+              <ng-container *ngIf="ov.journalTotals as jt; else degradedJournal">
+                <p class="bff-value">Dr {{ format(jt.debitTotalCents, ov.account.currency) }}</p>
+                <p class="bff-sub">Cr {{ format(jt.creditTotalCents, ov.account.currency) }}</p>
+              </ng-container>
+              <ng-template #degradedJournal>
+                <p class="bff-sub">Unavailable (degraded)</p>
+              </ng-template>
+            </div>
+            <div class="bff-card">
+              <h3>Recent Statement</h3>
+              <p class="bff-value">{{ ov.recentTransactions.length }} txn(s)</p>
+              <p class="bff-sub">
+                limit {{ ov.limit }}<span *ngIf="ov.degradedSections.includes('statement')"> · degraded</span>
+              </p>
+            </div>
+            <div class="bff-card">
+              <h3>Outbox Status</h3>
+              <ng-container *ngIf="ov.outboxSummary as ob; else degradedOutbox">
+                <p class="bff-value">{{ ob.totalEvents }} event(s)</p>
+                <div class="bff-counts">
+                  <span class="badge badge-neutral">PENDING {{ ob.pendingCount }}</span>
+                  <span class="badge badge-ok">SENT {{ ob.sentCount }}</span>
+                  <span class="badge badge-warn">FAILED {{ ob.failedCount }}</span>
+                  <span class="badge badge-error">DLQ {{ ob.deadLetterCount }}</span>
+                </div>
+              </ng-container>
+              <ng-template #degradedOutbox>
+                <p class="bff-sub">Unavailable (degraded)</p>
+              </ng-template>
+            </div>
           </div>
         </div>
       </section>
@@ -336,6 +442,9 @@ import { RefundController } from './refund-controller';
 export class AppComponent implements OnInit {
   private api = inject(ApiService);
   readonly statusOptions = OUTBOX_STATUS_OPTIONS;
+  readonly bff = new BffController({
+    getAccountOverview: (id, limit) => firstValueFrom(this.api.getAccountOverview(id, limit)),
+  });
   readonly outbox = new OutboxController({
     listOutbox: (status, limit) => firstValueFrom(this.api.listOutbox(status, limit)),
     replayOutboxEvent: (id) => firstValueFrom(this.api.replayOutboxEvent(id)),
@@ -373,6 +482,11 @@ export class AppComponent implements OnInit {
 
   get emptyOutboxMessage(): string {
     return getOutboxEmptyMessage(this.outbox.statusFilter);
+  }
+
+  get selectedBffAccountId(): string {
+    const current = this.bff.accountIdInput.trim();
+    return this.accounts.some((a) => a.id === current) ? current : '';
   }
 
   ngOnInit(): void {
@@ -426,6 +540,18 @@ export class AppComponent implements OnInit {
   onOutboxFilterChange(event: Event): void {
     const value = (event.target as HTMLSelectElement).value as OutboxStatusFilter;
     void this.outbox.setFilter(value);
+  }
+
+  onBffAccountSelect(event: Event): void {
+    const value = (event.target as HTMLSelectElement).value;
+    if (value) {
+      this.bff.accountIdInput = value;
+      this.bff.clearMessages();
+    }
+  }
+
+  onBffAccountIdInput(event: Event): void {
+    this.bff.accountIdInput = (event.target as HTMLInputElement).value;
   }
 
   onReplayEventIdInput(event: Event): void {
@@ -541,5 +667,9 @@ export class AppComponent implements OnInit {
 
   format(cents: number, currency = 'BRL'): string {
     return formatCents(cents, currency);
+  }
+
+  formatTimestamp(iso: string): string {
+    return formatCompactTimestamp(iso);
   }
 }
