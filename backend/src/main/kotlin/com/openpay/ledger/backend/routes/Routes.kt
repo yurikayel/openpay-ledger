@@ -20,6 +20,7 @@ import com.openpay.ledger.backend.repo.RefundRepository
 import com.openpay.ledger.backend.repo.ReplayOutcome
 import com.openpay.ledger.backend.repo.StatementRepository
 import com.openpay.ledger.backend.security.AdminAuthConfig
+import com.openpay.ledger.backend.security.JwtAuth
 import com.openpay.ledger.backend.security.authorizeAdmin
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
@@ -66,7 +67,10 @@ fun Route.configureHealthRoutes(dbHealthCheck: () -> Boolean = ::checkDatabaseCo
     }
 }
 
-fun Route.configureAccountRoutes(adminAuthConfig: AdminAuthConfig = AdminAuthConfig()) {
+fun Route.configureAccountRoutes(
+    adminAuthConfig: AdminAuthConfig = AdminAuthConfig(),
+    jwtClock: () -> Long = JwtAuth::defaultClock,
+) {
     get("/api/v1/accounts") {
         call.respond(accounts.list())
     }
@@ -103,7 +107,7 @@ fun Route.configureAccountRoutes(adminAuthConfig: AdminAuthConfig = AdminAuthCon
         call.respond(HttpStatusCode.OK, journal)
     }
     patch("/api/v1/accounts/{id}/status") {
-        val actor = call.authorizeAdmin(adminAuthConfig) ?: return@patch
+        val actor = call.authorizeAdmin(adminAuthConfig, jwtClock) ?: return@patch
         val id = call.parameters["id"] ?: return@patch call.respond(HttpStatusCode.BadRequest)
         val body = call.receive<BlockAccountRequest>()
         val updated = accounts.setBlocked(UUID.fromString(id), body.blocked, actor = actor)
@@ -111,7 +115,7 @@ fun Route.configureAccountRoutes(adminAuthConfig: AdminAuthConfig = AdminAuthCon
         call.respond(HttpStatusCode.NoContent)
     }
     get("/api/v1/audit") {
-        call.authorizeAdmin(adminAuthConfig) ?: return@get
+        call.authorizeAdmin(adminAuthConfig, jwtClock) ?: return@get
         val limit = parseLimitParam(
             values = call.request.queryParameters.getAll("limit"),
             defaultLimit = AuditRepository.DEFAULT_LIST_LIMIT,
@@ -163,6 +167,7 @@ fun Route.configurePaymentRoutes(
     refunds: RefundRepository = defaultRefunds,
     metrics: LedgerMetrics? = null,
     adminAuthConfig: AdminAuthConfig = AdminAuthConfig(),
+    jwtClock: () -> Long = JwtAuth::defaultClock,
 ) {
     post("/api/v1/payments") {
         val request = call.receive<PaymentRequestDto>()
@@ -170,7 +175,7 @@ fun Route.configurePaymentRoutes(
         call.respond(payments.pay(request, key, requestId = call.callId))
     }
     get("/api/v1/payments/{id}") {
-        call.authorizeAdmin(adminAuthConfig) ?: return@get
+        call.authorizeAdmin(adminAuthConfig, jwtClock) ?: return@get
         val paymentId = parseUuidOrNull(call.parameters["id"])
             ?: return@get call.respond(HttpStatusCode.BadRequest, ApiError("Invalid payment id"))
         val summary = payments.findSummary(paymentId)
@@ -178,7 +183,7 @@ fun Route.configurePaymentRoutes(
         call.respond(HttpStatusCode.OK, summary)
     }
     post("/api/v1/payments/{id}/refund") {
-        val actor = call.authorizeAdmin(adminAuthConfig) ?: return@post
+        val actor = call.authorizeAdmin(adminAuthConfig, jwtClock) ?: return@post
         val paymentId = parsePaymentUuid(call.parameters["id"], metrics)
             ?: return@post call.respond(HttpStatusCode.BadRequest, ApiError("Invalid payment id"))
         val parsedBody = receiveRefundBodyOrRespondError(call, metrics) ?: return@post
@@ -245,13 +250,14 @@ fun Route.configureAdminRoutes(
     outbox: OutboxRepository,
     metrics: LedgerMetrics,
     adminAuthConfig: AdminAuthConfig = AdminAuthConfig(),
+    jwtClock: () -> Long = JwtAuth::defaultClock,
 ) {
     get("/api/v1/admin/reconcile") {
-        call.authorizeAdmin(adminAuthConfig) ?: return@get
+        call.authorizeAdmin(adminAuthConfig, jwtClock) ?: return@get
         call.respond(HttpStatusCode.OK, ledger.reconcile())
     }
     get("/api/v1/admin/outbox") {
-        call.authorizeAdmin(adminAuthConfig) ?: return@get
+        call.authorizeAdmin(adminAuthConfig, jwtClock) ?: return@get
         val statusFilter = parseOutboxStatusParam(call.request.queryParameters.getAll("status"))
         val limit = parseLimitParam(
             values = call.request.queryParameters.getAll("limit"),
@@ -265,7 +271,7 @@ fun Route.configureAdminRoutes(
         )
     }
     post("/api/v1/admin/outbox/{id}/replay") {
-        val actor = call.authorizeAdmin(adminAuthConfig) ?: return@post
+        val actor = call.authorizeAdmin(adminAuthConfig, jwtClock) ?: return@post
         val id = call.parameters["id"]
             ?: return@post call.respond(HttpStatusCode.BadRequest, ApiError("Missing outbox event id"))
         when (val result = outbox.replayDeadLetter(UUID.fromString(id), actor = actor)) {
