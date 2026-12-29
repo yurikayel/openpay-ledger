@@ -7,6 +7,16 @@ Transactional digital wallet and **double-entry ledger** monorepo showcasing **J
 
 Fictional domain demonstrating modular client-server architecture, transactional outbox, and idempotent payment processing.
 
+## Live Preview
+
+Real screenshots captured against the live Ktor backend (H2 mode, ephemeral demo key cleared after login) and Angular Admin backoffice with fictional demo accounts, a real compensating refund (`PAYMENT_REFUNDED`), balanced double-entry reconciliation, outbox DLQ states, and sanitized audit actors:
+
+![OpenPay Admin full overview: admin session, balanced reconciliation, refunded payment lookup, outbox DLQ states, accounts, and audit log](./docs/assets/admin-overview.png)
+*Full Angular Admin overview running against the local Ktor API (`BALANCED` reconciliation across 4 checked accounts, `REFUNDED` payment lookup, `DEAD_LETTER`/`FAILED`/`PENDING`/`SENT` outbox rows, active and blocked fictional accounts, and sanitized audit trail).*
+
+![OpenPay Admin payment lookup, compensating refund state, and outbox DLQ table](./docs/assets/admin-refund-and-outbox.png)
+*Close-up of the Payment Lookup & Refund panel (`REFUNDED` status preventing double-refunds) and the Outbox & DLQ inspection table.*
+
 ## Architecture
 
 Full diagram, backend internals, security model, and endpoint matrix: [docs/architecture.md](./docs/architecture.md)
@@ -61,7 +71,9 @@ flowchart LR
 - **Atomic Conditional Debit & Idempotency:** Conditional `UPDATE accounts SET balance = balance - ? WHERE id = ? AND status = 'ACTIVE' AND balance >= ?` prevents overdrafts and lost updates under concurrent contention. `Idempotency-Key` enforces payload consistency (`409 Conflict` on mismatch) and resolves `SQLState 23505` races cleanly.
 - **Transactional Outbox with `FOR UPDATE SKIP LOCKED`:** `OutboxRepository.fetchPending` and `claimPending` use PostgreSQL `FOR UPDATE SKIP LOCKED` with lease expiration (`OUTBOX_LEASE_SECONDS`) for safe multi-replica claiming, while falling back cleanly to Exposed DSL on H2 for zero-Docker local tests.
 - **Wired `WebhookDispatcher` & HMAC-SHA256:** `OutboxWorker` runs optionally in `Application.kt` when `OUTBOX_WORKER_ENABLED=true` (default `false`), delivering signed webhooks via `KtorWebhookTransport` (`X-OpenPay-Signature: sha256=<hex>`, constant-time verification via `MessageDigest.isEqual`), deterministic exponential backoff, DLQ transitions, and graceful shutdown on `ApplicationStopped`.
-- **Real Readiness Probe, Observability & Contract Sync:** `GET /health` executes `SELECT 1` and returns `503` when the database is unavailable. `GET /metrics` exposes Micrometer + Prometheus metrics (`openpay_payments_total`, `openpay_refunds_total`, `openpay_credits_total`, `openpay_outbox_pending`, `openpay_outbox_dlq`, `openpay_outbox_replayed_total`). REST contracts and error responses (`400`/`401`/`403`/`404`/`409`/`503`) are formally specified in [docs/openapi.yaml](./docs/openapi.yaml) and verified across `14` routes by `scripts/check_contracts.py` in CI.
+- **Real Readiness Probe, Observability & Contract Sync:** `GET /health` executes `SELECT 1` and returns `503` when the database is unavailable. `GET /metrics` exposes Micrometer + Prometheus metrics (`openpay_payments_total`, `openpay_refunds_total`, `openpay_credits_total`, `openpay_outbox_pending`, `openpay_outbox_dlq`, `openpay_outbox_replayed_total`). REST contracts and error responses (`400`/`401`/`403`/`404`/`409`/`503`) are formally specified in [docs/openapi.yaml](./docs/openapi.yaml) and verified across `15` routes by `scripts/check_contracts.py` in CI.
+- **BFF Aggregation, Circuit Breaker & TTL Cache:** `GET /api/v1/bff/accounts/{id}/overview` (`bff/AccountOverviewBff.kt`) composes account balance, statement, ledger totals, and outbox counts behind a lightweight `CircuitBreaker` (`resilience/CircuitBreaker.kt`) and bounded TTL `ResponseCache` (`cache/ResponseCache.kt`), surfacing `X-Cache` (`HIT`/`MISS`/`BYPASS`) and `Cache-Control` headers with graceful partial degradation.
+- **Dual Admin Auth (`API_KEY_OR_JWT`) & On-Call Runbook:** Administrative routes accept either `X-Admin-Api-Key` or an HS256 `Authorization: Bearer <jwt>` requiring `scope: ledger:admin` (`security/JwtAuth.kt`, pure-JDK verification), paired with incident triage and recovery procedures in [docs/ONCALL_PLAYBOOK.md](./docs/ONCALL_PLAYBOOK.md).
 - **Flyway Versioned Migrations & Real PostgreSQL 16 CI:** `DatabaseFactory` runs Flyway (`V1__baseline.sql`, `V2__double_entry.sql`, `V3__compensating_refunds.sql`) automatically on PostgreSQL startup while keeping zero-Docker H2 `SchemaUtils.create` for local tests. The `backend-postgres` GitHub Actions job validates the full backend suite (including Flyway history and append-only trigger immutability) against a live `postgres:16` service container.
 
 ## KMP 3-Target Build Matrix
@@ -78,10 +90,12 @@ Room and `BundledSQLiteDriver` are isolated into the shared `roomMain` hierarchy
 
 | Module | Command | Tests | Notes |
 | --- | --- | --- | --- |
-| `backend/` | `./gradlew :backend:test` | **79** tests (18 suites) | 78 run on H2 + 1 Postgres-only `FlywayMigrationTest` (all 79 run in `backend-postgres` CI) |
+| `backend/` | `./gradlew :backend:test` | **98** tests (20 suites) | 97 run on H2 + 1 Postgres-only `FlywayMigrationTest` (all 98 run in `backend-postgres` CI) |
 | `shared/` | `./gradlew :shared:desktopTest` | **25** tests (4 suites) | 23 in `commonTest` (`OfflinePaymentQueueTest`, `PaymentRepositoryImplTest`, `HomeViewModelTest`) + 2 in `desktopTest` (`RoomMigrationAndPersistenceTest`) |
 | `admin/` | `cd admin && npm test` | **25** tests (10 suites) | `AdminApiKeyStore`, URL/header builders, `OutboxController`, `RefundController`, audit/error helpers |
-| Contracts | `python3 scripts/check_contracts.py` | **14** routes | Enforces parity across `Routes.kt`, `openapi.yaml`, `public-api-contract.md`, `architecture.md`, and `k6_ledger.js` |
+| Contracts | `python3 scripts/check_contracts.py` | **15** routes | Enforces parity across `Routes.kt`, `openapi.yaml`, `public-api-contract.md`, `architecture.md`, and `k6_ledger.js` |
+
+**Total:** **148** automated tests across **34** suites (**98** backend + **25** shared + **25** admin) and **15** contract-checked REST routes.
 
 ## Stack
 
@@ -166,6 +180,7 @@ Full OpenAPI 3.0 specification: [docs/openapi.yaml](./docs/openapi.yaml)
 | GET | `/api/v1/accounts/{id}` | Account + cached balance |
 | GET | `/api/v1/accounts/{id}/statement` | Transaction list (newest first) |
 | GET | `/api/v1/accounts/{id}/journal` | Double-entry journal entries + debit/credit totals |
+| GET | `/api/v1/bff/accounts/{id}/overview` | Aggregated account overview (`CircuitBreaker` + TTL `ResponseCache`, `X-Cache` header) |
 | POST | `/api/v1/payments` | Idempotent debit (`Idempotency-Key` header) |
 | GET | `/api/v1/payments/{id}` | Payment summary lookup without `idempotencyKey` (**admin auth required**) |
 | POST | `/api/v1/payments/{id}/refund` | Idempotent compensating refund (`Idempotency-Key`, **admin auth required**) |
@@ -198,7 +213,7 @@ See [SECURITY.md](./SECURITY.md) for the full security policy and vulnerability 
 - **`Idempotency-Key` semantics:** Resolved from the non-blank `Idempotency-Key` header (falling back to body `idempotencyKey`). Replays must match `(accountId, amountCents, type)` or return `409 Conflict`. Concurrent `23505` races roll back cleanly and re-read the winning transaction.
 - **HMAC-SHA256 webhooks & Dead-Letter Queue (DLQ):** `HmacSigner` signs webhook payloads as `sha256=<hex>` and verifies with constant-time `MessageDigest.isEqual`. `WebhookDispatcher` claims rows via `claimPending` (`FOR UPDATE SKIP LOCKED` on PostgreSQL + lease window), applies deterministic exponential backoff via `RetryPolicy` (`min(maxDelayMs, baseDelayMs * 2^(attempt - 1))`), and transitions exhausted rows to `DEAD_LETTER`.
 - **Offline-first KMP store-and-forward queue:** `OfflinePaymentQueue` in `shared/src/commonMain` is wired into `PaymentRepositoryImpl` and `HomeViewModel`, using pure Kotlin (`kotlinx.serialization` + `kotlinx.datetime`) across Android, Desktop, and Wasm with FIFO ordering, `idempotencyKey` deduplication, exponential backoff, DLQ with manual recovery actions (`Retry DLQ` / `Clear DLQ`, plus per-key discard), and `exportJson()`/`importJson()` snapshots persisted to Room (`offline_queue_snapshots`, `MIGRATION_1_2`) on Android/Desktop and `MemoryLocalStore` on Wasm.
-- **API contract tracking:** Formal REST spec in [docs/openapi.yaml](./docs/openapi.yaml) plus cross-layer contract notes in [docs/public-api-contract.md](./docs/public-api-contract.md), verified across `14` routes by `scripts/check_contracts.py`.
+- **API contract tracking:** Formal REST spec in [docs/openapi.yaml](./docs/openapi.yaml) plus cross-layer contract notes in [docs/public-api-contract.md](./docs/public-api-contract.md), verified across `15` routes by `scripts/check_contracts.py`.
 
 ### Load testing with `k6`
 
