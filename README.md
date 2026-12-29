@@ -74,7 +74,7 @@ flowchart LR
 - **Real Readiness Probe, Observability & Contract Sync:** `GET /health` executes `SELECT 1` and returns `503` when the database is unavailable. `GET /metrics` exposes Micrometer + Prometheus metrics (`openpay_payments_total`, `openpay_refunds_total`, `openpay_credits_total`, `openpay_outbox_pending`, `openpay_outbox_dlq`, `openpay_outbox_replayed_total`). REST contracts and error responses (`400`/`401`/`403`/`404`/`409`/`503`) are formally specified in [docs/openapi.yaml](./docs/openapi.yaml) and verified across `15` routes by `scripts/check_contracts.py` in CI.
 - **BFF Aggregation, Circuit Breaker & Distributed Redis 7 Cache:** `GET /api/v1/bff/accounts/{id}/overview` (`bff/AccountOverviewBff.kt`) composes account balance, statement, ledger totals, and outbox counts behind a lightweight `CircuitBreaker` (`resilience/CircuitBreaker.kt`) and pluggable TTL `ResponseCache` (`cache/ResponseCache.kt`). Local zero-Docker runs default to `InMemoryTtlCache`; setting `REDIS_URL` enables fail-open `RedisResponseCache` (`cache/RedisResponseCache.kt`, Lettuce + `PSETEX`/`DEL`, `200 ms` timeout, `openpay_bff_cache_errors_total`), surfacing `X-Cache` (`HIT`/`MISS`/`BYPASS`) and `Cache-Control` headers with graceful partial degradation.
 - **Dual Admin Auth (`API_KEY_OR_JWT`) & On-Call Runbook:** Administrative routes accept either `X-Admin-Api-Key` or an HS256 `Authorization: Bearer <jwt>` requiring `scope: ledger:admin` (`security/JwtAuth.kt`, pure-JDK verification), paired with incident triage and recovery procedures in [docs/ONCALL_PLAYBOOK.md](./docs/ONCALL_PLAYBOOK.md).
-- **Flyway Versioned Migrations & Real PostgreSQL 16 + Redis 7 CI:** `DatabaseFactory` runs Flyway (`V1__baseline.sql`, `V2__double_entry.sql`, `V3__compensating_refunds.sql`) automatically on PostgreSQL startup while keeping zero-Docker H2 `SchemaUtils.create` for local tests. The `backend-postgres` GitHub Actions job validates the full backend suite (including Flyway history, append-only trigger immutability, and live `RedisResponseCache` integration) against live `postgres:16` and `redis:7-alpine` service containers.
+- **Flyway Versioned Migrations & Real PostgreSQL 16 + Redis 7 CI:** `DatabaseFactory` runs Flyway (`V1__baseline.sql`, `V2__double_entry.sql`, `V3__compensating_refunds.sql`) automatically on PostgreSQL startup while keeping zero-Docker H2 `SchemaUtils.create` for local tests. The backend test suite runs on **JUnit 5** (`useJUnitPlatform()`) with **MockK** unit tests (`BffAndWebhookMockKTest`) and a Docker-gated **Testcontainers PostgreSQL 16** test (`TestcontainersPostgresIntegrationTest`, `postgres:16-alpine`). The `backend-postgres` GitHub Actions job validates the full backend suite (including Flyway history, append-only trigger immutability, `FOR UPDATE SKIP LOCKED` claiming, and live `RedisResponseCache` integration) against live `postgres:16` and `redis:7-alpine` service containers.
 
 ## KMP 3-Target Build Matrix
 
@@ -90,12 +90,12 @@ Room and `BundledSQLiteDriver` are isolated into the shared `roomMain` hierarchy
 
 | Module | Command | Tests | Notes |
 | --- | --- | --- | --- |
-| `backend/` | `./gradlew :backend:test` | **103** tests (21 suites) | 101 run on H2 + 2 env-gated live integration tests (`FlywayMigrationTest` PG 16, `RedisResponseCacheTest` Redis 7 — all 103 run in `backend-postgres` CI) |
+| `backend/` | `./gradlew :backend:test` | **110** tests (23 suites) | JUnit 5 + MockK + Testcontainers: 107 run zero-Docker (101 H2 + 6 MockK) + 2 env-gated live tests (`FlywayMigrationTest` PG 16, `RedisResponseCacheTest` Redis 7) + 1 Docker-gated Testcontainers test (`TestcontainersPostgresIntegrationTest` — all 110 run in `backend-postgres` CI) |
 | `shared/` | `./gradlew :shared:desktopTest` | **25** tests (4 suites) | 23 in `commonTest` (`OfflinePaymentQueueTest`, `PaymentRepositoryImplTest`, `HomeViewModelTest`) + 2 in `desktopTest` (`RoomMigrationAndPersistenceTest`) |
 | `admin/` | `cd admin && npm test` | **25** tests (10 suites) | `AdminApiKeyStore`, URL/header builders, `OutboxController`, `RefundController`, audit/error helpers |
 | Contracts | `python3 scripts/check_contracts.py` | **15** routes | Enforces parity across `Routes.kt`, `openapi.yaml`, `public-api-contract.md`, `architecture.md`, and `k6_ledger.js` |
 
-**Total:** **153** automated tests across **35** suites (**103** backend + **25** shared + **25** admin) and **15** contract-checked REST routes.
+**Total:** **160** automated tests across **37** suites (**110** backend + **25** shared + **25** admin) and **15** contract-checked REST routes.
 
 ## Stack
 

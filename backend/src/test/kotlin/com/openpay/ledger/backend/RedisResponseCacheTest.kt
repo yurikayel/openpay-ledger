@@ -29,7 +29,7 @@ import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
 import org.jetbrains.exposed.sql.insert
 import org.jetbrains.exposed.sql.transactions.transaction
-import org.junit.Assume.assumeTrue
+import org.junit.jupiter.api.Assumptions.assumeTrue
 import java.net.ServerSocket
 import java.time.OffsetDateTime
 import java.time.ZoneOffset
@@ -184,8 +184,8 @@ class RedisResponseCacheTest {
     fun liveRedisSupportsPutGetShortTtlExpiryInvalidateAndMalformedFallback() = runBlocking {
         val redisUrl = System.getenv("OPENPAY_TEST_REDIS_URL")
         assumeTrue(
-            "Skipping live Redis integration test when OPENPAY_TEST_REDIS_URL is unset",
             !redisUrl.isNullOrBlank(),
+            "Skipping live Redis integration test when OPENPAY_TEST_REDIS_URL is unset",
         )
 
         val metrics = LedgerMetrics()
