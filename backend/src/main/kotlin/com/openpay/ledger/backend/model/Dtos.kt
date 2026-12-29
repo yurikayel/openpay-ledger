@@ -195,6 +195,11 @@ data class HealthResponseDto(
 )
 
 @Serializable
+data class LivenessResponseDto(
+    val status: String,
+)
+
+@Serializable
 data class AccountDiscrepancyDto(
     val accountId: String,
     val cachedBalanceCents: Long,

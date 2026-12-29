@@ -4,6 +4,7 @@ import com.openpay.ledger.backend.ApiError
 import com.openpay.ledger.backend.bff.AccountOverviewBff
 import com.openpay.ledger.backend.model.BlockAccountRequest
 import com.openpay.ledger.backend.model.HealthResponseDto
+import com.openpay.ledger.backend.model.LivenessResponseDto
 import com.openpay.ledger.backend.model.OutboxEventListDto
 import com.openpay.ledger.backend.model.OutboxEventStatus
 import com.openpay.ledger.backend.model.PaymentRequestDto
@@ -20,6 +21,7 @@ import com.openpay.ledger.backend.repo.RefundRepository
 import com.openpay.ledger.backend.repo.ReplayOutcome
 import com.openpay.ledger.backend.repo.StatementRepository
 import com.openpay.ledger.backend.security.AdminAuthConfig
+import com.openpay.ledger.backend.security.JwksKeyCache
 import com.openpay.ledger.backend.security.JwtAuth
 import com.openpay.ledger.backend.security.authorizeAdmin
 import io.ktor.http.ContentType
@@ -58,18 +60,28 @@ fun checkDatabaseConnection(): Boolean = try {
 
 fun Route.configureHealthRoutes(dbHealthCheck: () -> Boolean = ::checkDatabaseConnection) {
     get("/health") {
-        val dbUp = dbHealthCheck()
-        if (dbUp) {
-            call.respond(HttpStatusCode.OK, HealthResponseDto(status = "ok", database = "up"))
-        } else {
-            call.respond(HttpStatusCode.ServiceUnavailable, HealthResponseDto(status = "degraded", database = "down"))
-        }
+        respondReadiness(call, dbHealthCheck)
+    }
+    get("/health/live") {
+        call.respond(HttpStatusCode.OK, LivenessResponseDto(status = "ok"))
+    }
+    get("/health/ready") {
+        respondReadiness(call, dbHealthCheck)
+    }
+}
+
+private suspend fun respondReadiness(call: ApplicationCall, dbHealthCheck: () -> Boolean) {
+    if (dbHealthCheck()) {
+        call.respond(HttpStatusCode.OK, HealthResponseDto(status = "ok", database = "up"))
+    } else {
+        call.respond(HttpStatusCode.ServiceUnavailable, HealthResponseDto(status = "degraded", database = "down"))
     }
 }
 
 fun Route.configureAccountRoutes(
     adminAuthConfig: AdminAuthConfig = AdminAuthConfig(),
     jwtClock: () -> Long = JwtAuth::defaultClock,
+    jwksCache: JwksKeyCache? = null,
 ) {
     get("/api/v1/accounts") {
         call.respond(accounts.list())
@@ -107,7 +119,7 @@ fun Route.configureAccountRoutes(
         call.respond(HttpStatusCode.OK, journal)
     }
     patch("/api/v1/accounts/{id}/status") {
-        val actor = call.authorizeAdmin(adminAuthConfig, jwtClock) ?: return@patch
+        val actor = call.authorizeAdmin(adminAuthConfig, jwtClock, jwksCache) ?: return@patch
         val id = call.parameters["id"] ?: return@patch call.respond(HttpStatusCode.BadRequest)
         val body = call.receive<BlockAccountRequest>()
         val updated = accounts.setBlocked(UUID.fromString(id), body.blocked, actor = actor)
@@ -115,7 +127,7 @@ fun Route.configureAccountRoutes(
         call.respond(HttpStatusCode.NoContent)
     }
     get("/api/v1/audit") {
-        call.authorizeAdmin(adminAuthConfig, jwtClock) ?: return@get
+        call.authorizeAdmin(adminAuthConfig, jwtClock, jwksCache) ?: return@get
         val limit = parseLimitParam(
             values = call.request.queryParameters.getAll("limit"),
             defaultLimit = AuditRepository.DEFAULT_LIST_LIMIT,
@@ -168,6 +180,7 @@ fun Route.configurePaymentRoutes(
     metrics: LedgerMetrics? = null,
     adminAuthConfig: AdminAuthConfig = AdminAuthConfig(),
     jwtClock: () -> Long = JwtAuth::defaultClock,
+    jwksCache: JwksKeyCache? = null,
 ) {
     post("/api/v1/payments") {
         val request = call.receive<PaymentRequestDto>()
@@ -175,7 +188,7 @@ fun Route.configurePaymentRoutes(
         call.respond(payments.pay(request, key, requestId = call.callId))
     }
     get("/api/v1/payments/{id}") {
-        call.authorizeAdmin(adminAuthConfig, jwtClock) ?: return@get
+        call.authorizeAdmin(adminAuthConfig, jwtClock, jwksCache) ?: return@get
         val paymentId = parseUuidOrNull(call.parameters["id"])
             ?: return@get call.respond(HttpStatusCode.BadRequest, ApiError("Invalid payment id"))
         val summary = payments.findSummary(paymentId)
@@ -183,7 +196,7 @@ fun Route.configurePaymentRoutes(
         call.respond(HttpStatusCode.OK, summary)
     }
     post("/api/v1/payments/{id}/refund") {
-        val actor = call.authorizeAdmin(adminAuthConfig, jwtClock) ?: return@post
+        val actor = call.authorizeAdmin(adminAuthConfig, jwtClock, jwksCache) ?: return@post
         val paymentId = parsePaymentUuid(call.parameters["id"], metrics)
             ?: return@post call.respond(HttpStatusCode.BadRequest, ApiError("Invalid payment id"))
         val parsedBody = receiveRefundBodyOrRespondError(call, metrics) ?: return@post
@@ -251,13 +264,14 @@ fun Route.configureAdminRoutes(
     metrics: LedgerMetrics,
     adminAuthConfig: AdminAuthConfig = AdminAuthConfig(),
     jwtClock: () -> Long = JwtAuth::defaultClock,
+    jwksCache: JwksKeyCache? = null,
 ) {
     get("/api/v1/admin/reconcile") {
-        call.authorizeAdmin(adminAuthConfig, jwtClock) ?: return@get
+        call.authorizeAdmin(adminAuthConfig, jwtClock, jwksCache) ?: return@get
         call.respond(HttpStatusCode.OK, ledger.reconcile())
     }
     get("/api/v1/admin/outbox") {
-        call.authorizeAdmin(adminAuthConfig, jwtClock) ?: return@get
+        call.authorizeAdmin(adminAuthConfig, jwtClock, jwksCache) ?: return@get
         val statusFilter = parseOutboxStatusParam(call.request.queryParameters.getAll("status"))
         val limit = parseLimitParam(
             values = call.request.queryParameters.getAll("limit"),
@@ -271,7 +285,7 @@ fun Route.configureAdminRoutes(
         )
     }
     post("/api/v1/admin/outbox/{id}/replay") {
-        val actor = call.authorizeAdmin(adminAuthConfig, jwtClock) ?: return@post
+        val actor = call.authorizeAdmin(adminAuthConfig, jwtClock, jwksCache) ?: return@post
         val id = call.parameters["id"]
             ?: return@post call.respond(HttpStatusCode.BadRequest, ApiError("Missing outbox event id"))
         when (val result = outbox.replayDeadLetter(UUID.fromString(id), actor = actor)) {

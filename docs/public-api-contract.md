@@ -9,6 +9,8 @@ Formal schema: [openapi.yaml](./openapi.yaml)
 | Method | Path | Headers | Notes |
 | --- | --- | --- | --- |
 | `GET` | `/health` | — | Executes `SELECT 1`; returns `200` `{"status":"ok","database":"up"}` or `503` `{"status":"degraded","database":"down"}` |
+| `GET` | `/health/live` | — | Kubernetes liveness probe; returns `200` `{"status":"ok"}` whenever the Netty event loop is alive (no DB query) |
+| `GET` | `/health/ready` | — | Kubernetes readiness probe; executes `SELECT 1` and returns `200` `{"status":"ok","database":"up"}` or `503` `{"status":"degraded","database":"down"}` |
 | `GET` | `/metrics` | — | Prometheus text exposition format (`0.0.4`) with JVM/Ktor and OpenPay business metrics (`openpay_payments_total`, `openpay_refunds_total`, `openpay_credits_total`, `openpay_outbox_pending`, `openpay_outbox_dlq`, `openpay_outbox_replayed_total`, `openpay_bff_requests_total`, `openpay_bff_degraded_sections_total`) |
 | `GET` | `/api/v1/bff/accounts/{id}/overview` | — | Public read (matching `/statement` and `/journal`) aggregating account summary (critical, `404` if missing), recent bounded transactions (`limit` `1..50`, default `10`), full-account ledger totals, and outbox event counts in parallel with per-section `withTimeout` + `CircuitBreaker` graceful fallback (`partial: true`, `degradedSections`). Uses pluggable `ResponseCache` (default: bounded `InMemoryTtlCache`, 5s TTL; Redis is a future adapter) with `X-Cache: HIT|MISS` and `Cache-Control: private, max-age=5` (`no-store` when `partial: true`, never cached); `400` on bad UUID or invalid/duplicate/out-of-range `limit` |
 | `GET` | `/api/v1/accounts` | — | Lists accounts (`AccountDto[]`), including system contra-accounts |

@@ -3,10 +3,13 @@ package com.openpay.ledger.backend.security
 import io.ktor.http.HttpStatusCode
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
+import java.security.Signature
+import java.security.interfaces.RSAPublicKey
 import java.util.Base64
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
@@ -16,6 +19,8 @@ data class JwtAuthConfig(
     val issuer: String? = null,
     val audience: String? = null,
     val requiredScope: String = DEFAULT_REQUIRED_SCOPE,
+    val jwksUrl: String? = null,
+    val jwksCacheTtlSeconds: Long = JwksKeyCache.DEFAULT_CACHE_TTL_SECONDS,
 ) {
     val normalizedSecret: String?
         get() = secret?.trim()?.takeIf { it.isNotEmpty() }
@@ -26,13 +31,17 @@ data class JwtAuthConfig(
     val normalizedAudience: String?
         get() = audience?.trim()?.takeIf { it.isNotEmpty() }
 
+    val normalizedJwksUrl: String?
+        get() = jwksUrl?.trim()?.takeIf { it.isNotEmpty() }
+
     val enabled: Boolean
-        get() = normalizedSecret != null
+        get() = normalizedSecret != null || normalizedJwksUrl != null
 
     companion object {
         const val ENV_JWT_SECRET = "OPENPAY_JWT_SECRET"
         const val ENV_JWT_ISSUER = "OPENPAY_JWT_ISSUER"
         const val ENV_JWT_AUDIENCE = "OPENPAY_JWT_AUDIENCE"
+        const val ENV_JWT_JWKS_URL = "OPENPAY_JWT_JWKS_URL"
         const val DEFAULT_REQUIRED_SCOPE = "ledger:admin"
         const val RECOMMENDED_MIN_SECRET_BYTES = 32
 
@@ -40,6 +49,7 @@ data class JwtAuthConfig(
             secret = env[ENV_JWT_SECRET]?.trim()?.takeIf { it.isNotEmpty() },
             issuer = env[ENV_JWT_ISSUER]?.trim()?.takeIf { it.isNotEmpty() },
             audience = env[ENV_JWT_AUDIENCE]?.trim()?.takeIf { it.isNotEmpty() },
+            jwksUrl = env[ENV_JWT_JWKS_URL]?.trim()?.takeIf { it.isNotEmpty() },
         )
     }
 }
@@ -55,19 +65,24 @@ sealed interface JwtVerificationResult {
 }
 
 /**
- * Pure-JDK OAuth2/OIDC-compatible HS256 JWT Bearer verifier with zero external dependencies.
+ * Pure-JDK OAuth2/OIDC JWT Bearer verifier supporting HS256 (shared secret) and RS256 (JWKS)
+ * with zero external dependencies.
  *
  * Security invariants:
- * - Pins `alg` strictly to `"HS256"` (rejecting `"none"`, other algorithms, and missing `alg`).
- * - Verifies HMAC-SHA256 signature with constant-time [MessageDigest.isEqual] before trusting claims.
+ * - Strictly pins `alg` to `"HS256"` (only when `secret` is configured) or `"RS256"` (only when
+ *   a JWKS source is configured), rejecting `"none"`, missing `alg`, and HMAC-vs-RSA confusion.
+ * - Verifies HMAC-SHA256 with constant-time [MessageDigest.isEqual] and RSA with `SHA256withRSA`
+ *   before trusting claims.
  * - Requires numeric `exp` claim; validates optional `nbf`, configured `iss`, and configured `aud`.
  * - Enforces required scope (`ledger:admin` by default) with HTTP 403 when missing.
- * - Never includes raw tokens, secrets, or decoded claims in error messages or logs.
+ * - Never includes raw tokens, secrets, keys, or decoded claims in error messages or logs.
  */
 object JwtAuth {
     const val HEADER_AUTHORIZATION = "Authorization"
     const val ALGORITHM_HS256 = "HS256"
+    const val ALGORITHM_RS256 = "RS256"
     private const val HMAC_SHA256 = "HmacSHA256"
+    private const val RSA_SHA256 = "SHA256withRSA"
     private const val HS256_SIGNATURE_BYTES = 32
     private const val BEARER_PREFIX = "Bearer "
     private val BASE64URL_PATTERN = Regex("^[A-Za-z0-9_-]+$")
@@ -87,29 +102,37 @@ object JwtAuth {
     fun verify(
         token: String,
         config: JwtAuthConfig,
+        jwksCache: JwksKeyCache? = null,
         clock: () -> Long = ::defaultClock,
     ): JwtVerificationResult {
-        val secret = config.normalizedSecret
-            ?: return reject(HttpStatusCode.ServiceUnavailable, "JWT authentication is not configured")
+        if (!config.enabled && jwksCache == null) {
+            return reject(HttpStatusCode.ServiceUnavailable, "JWT authentication is not configured")
+        }
         val parts = splitAndValidateParts(token)
             ?: return reject(HttpStatusCode.Unauthorized, "Malformed bearer token")
         val (encodedHeader, encodedPayload, encodedSignature) = parts
 
         val header = parseJsonObject(decodeBase64Url(encodedHeader))
             ?: return reject(HttpStatusCode.Unauthorized, "Malformed bearer token header")
-        if (!isValidHs256Header(header)) {
-            return reject(HttpStatusCode.Unauthorized, "Unsupported bearer token algorithm")
-        }
+        val alg = extractValidatedAlgorithm(header)
+            ?: return reject(HttpStatusCode.Unauthorized, "Unsupported bearer token algorithm")
 
         val providedSig = decodeBase64Url(encodedSignature)
             ?: return reject(HttpStatusCode.Unauthorized, "Malformed bearer token signature")
-        if (!verifyHmacSha256("$encodedHeader.$encodedPayload", providedSig, secret)) {
-            return reject(HttpStatusCode.Unauthorized, "Invalid bearer token signature")
-        }
+        val nowEpochSeconds = clock()
+        verifySignature(
+            alg = alg,
+            header = header,
+            signingInput = "$encodedHeader.$encodedPayload",
+            providedSig = providedSig,
+            config = config,
+            jwksCache = jwksCache,
+            nowEpochSeconds = nowEpochSeconds,
+        )?.let { return it }
 
         val payload = parseJsonObject(decodeBase64Url(encodedPayload))
             ?: return reject(HttpStatusCode.Unauthorized, "Malformed bearer token payload")
-        return validateClaims(payload, config, clock())
+        return validateClaims(payload, config, nowEpochSeconds)
     }
 
     internal fun verifyHmacSha256(signingInput: String, providedSignature: ByteArray, secret: String): Boolean {
@@ -122,6 +145,83 @@ object JwtAuth {
         val mac = Mac.getInstance(HMAC_SHA256)
         mac.init(SecretKeySpec(secret.toByteArray(StandardCharsets.UTF_8), HMAC_SHA256))
         return mac.doFinal(signingInput.toByteArray(StandardCharsets.US_ASCII))
+    }
+
+    internal fun verifyRsaSha256(
+        signingInput: String,
+        providedSignature: ByteArray,
+        publicKey: RSAPublicKey,
+    ): Boolean {
+        val expectedBytes = (publicKey.modulus.bitLength() + 7) / 8
+        if (providedSignature.size != expectedBytes) return false
+        return try {
+            val verifier = Signature.getInstance(RSA_SHA256)
+            verifier.initVerify(publicKey)
+            verifier.update(signingInput.toByteArray(StandardCharsets.US_ASCII))
+            verifier.verify(providedSignature)
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun verifySignature(
+        alg: String,
+        header: JsonObject,
+        signingInput: String,
+        providedSig: ByteArray,
+        config: JwtAuthConfig,
+        jwksCache: JwksKeyCache?,
+        nowEpochSeconds: Long,
+    ): JwtVerificationResult.Rejected? = when (alg) {
+        ALGORITHM_HS256 -> verifyHs256Signature(signingInput, providedSig, config.normalizedSecret)
+        ALGORITHM_RS256 -> verifyRs256Signature(header, signingInput, providedSig, jwksCache, nowEpochSeconds)
+        else -> reject(HttpStatusCode.Unauthorized, "Unsupported bearer token algorithm")
+    }
+
+    private fun verifyHs256Signature(
+        signingInput: String,
+        providedSig: ByteArray,
+        secret: String?,
+    ): JwtVerificationResult.Rejected? {
+        if (secret == null) {
+            return reject(HttpStatusCode.Unauthorized, "Unsupported bearer token algorithm")
+        }
+        return if (verifyHmacSha256(signingInput, providedSig, secret)) {
+            null
+        } else {
+            reject(HttpStatusCode.Unauthorized, "Invalid bearer token signature")
+        }
+    }
+
+    private fun verifyRs256Signature(
+        header: JsonObject,
+        signingInput: String,
+        providedSig: ByteArray,
+        jwksCache: JwksKeyCache?,
+        nowEpochSeconds: Long,
+    ): JwtVerificationResult.Rejected? {
+        if (jwksCache == null) {
+            return reject(HttpStatusCode.Unauthorized, "Unsupported bearer token algorithm")
+        }
+        val kidElement = header["kid"]
+        val kid = if (kidElement != null) {
+            kidElement.asStrictString()?.takeIf { it.isNotEmpty() }
+                ?: return reject(HttpStatusCode.Unauthorized, "Malformed bearer token header")
+        } else {
+            null
+        }
+        val publicKey = when (val lookup = jwksCache.resolveKey(kid, nowEpochSeconds)) {
+            is JwksLookupResult.Found -> lookup.key
+            JwksLookupResult.NotFound ->
+                return reject(HttpStatusCode.Unauthorized, "Unknown bearer token signing key")
+            JwksLookupResult.Unavailable ->
+                return reject(HttpStatusCode.ServiceUnavailable, "JWT signing keys unavailable")
+        }
+        return if (verifyRsaSha256(signingInput, providedSig, publicKey)) {
+            null
+        } else {
+            reject(HttpStatusCode.Unauthorized, "Invalid bearer token signature")
+        }
     }
 
     private fun splitAndValidateParts(token: String): Triple<String, String, String>? {
@@ -147,12 +247,13 @@ object JwtAuth {
         }
     }
 
-    private fun isValidHs256Header(header: JsonObject): Boolean {
-        val alg = header["alg"].asStrictString() ?: return false
-        if (alg != ALGORITHM_HS256) return false
-        val typElement = header["typ"] ?: return true
-        val typ = typElement.asStrictString() ?: return false
-        return typ.equals("JWT", ignoreCase = true) || typ.equals("at+jwt", ignoreCase = true)
+    private fun extractValidatedAlgorithm(header: JsonObject): String? {
+        val alg = header["alg"].asStrictString() ?: return null
+        if (alg != ALGORITHM_HS256 && alg != ALGORITHM_RS256) return null
+        val typElement = header["typ"] ?: return alg
+        val typ = typElement.asStrictString() ?: return null
+        val validTyp = typ.equals("JWT", ignoreCase = true) || typ.equals("at+jwt", ignoreCase = true)
+        return if (validTyp) alg else null
     }
 
     private fun validateClaims(
@@ -217,17 +318,17 @@ object JwtAuth {
         }
     }
 
-    private fun parseScopes(scopeElement: kotlinx.serialization.json.JsonElement?): Set<String> {
+    private fun parseScopes(scopeElement: JsonElement?): Set<String> {
         val raw = scopeElement.asStrictString() ?: return emptySet()
         return raw.split(' ').filter { it.isNotEmpty() }.toSet()
     }
 
-    private fun kotlinx.serialization.json.JsonElement?.asStrictString(): String? {
+    private fun JsonElement?.asStrictString(): String? {
         val primitive = this as? JsonPrimitive ?: return null
         return if (primitive.isString) primitive.content else null
     }
 
-    private fun kotlinx.serialization.json.JsonElement?.asStrictLong(): Long? {
+    private fun JsonElement?.asStrictLong(): Long? {
         val primitive = this as? JsonPrimitive ?: return null
         if (primitive.isString) return null
         return primitive.content.toLongOrNull()

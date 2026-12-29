@@ -71,9 +71,10 @@ flowchart LR
 - **Atomic Conditional Debit & Idempotency:** Conditional `UPDATE accounts SET balance = balance - ? WHERE id = ? AND status = 'ACTIVE' AND balance >= ?` prevents overdrafts and lost updates under concurrent contention. `Idempotency-Key` enforces payload consistency (`409 Conflict` on mismatch) and resolves `SQLState 23505` races cleanly.
 - **Transactional Outbox with `FOR UPDATE SKIP LOCKED`:** `OutboxRepository.fetchPending` and `claimPending` use PostgreSQL `FOR UPDATE SKIP LOCKED` with lease expiration (`OUTBOX_LEASE_SECONDS`) for safe multi-replica claiming, while falling back cleanly to Exposed DSL on H2 for zero-Docker local tests.
 - **Wired `WebhookDispatcher` & HMAC-SHA256:** `OutboxWorker` runs optionally in `Application.kt` when `OUTBOX_WORKER_ENABLED=true` (default `false`), delivering signed webhooks via `KtorWebhookTransport` (`X-OpenPay-Signature: sha256=<hex>`, constant-time verification via `MessageDigest.isEqual`), deterministic exponential backoff, DLQ transitions, and graceful shutdown on `ApplicationStopped`.
-- **Real Readiness Probe, Observability & Contract Sync:** `GET /health` executes `SELECT 1` and returns `503` when the database is unavailable. `GET /metrics` exposes Micrometer + Prometheus metrics (`openpay_payments_total`, `openpay_refunds_total`, `openpay_credits_total`, `openpay_outbox_pending`, `openpay_outbox_dlq`, `openpay_outbox_replayed_total`). REST contracts and error responses (`400`/`401`/`403`/`404`/`409`/`503`) are formally specified in [docs/openapi.yaml](./docs/openapi.yaml) and verified across `15` routes by `scripts/check_contracts.py` in CI.
+- **Real Readiness/Liveness Probes, Observability & Contract Sync:** `GET /health/live` returns `200` when the Netty event loop is alive; `GET /health` and `GET /health/ready` execute `SELECT 1` and return `503` when the database is unavailable. `GET /metrics` exposes Micrometer + Prometheus metrics (`openpay_payments_total`, `openpay_refunds_total`, `openpay_credits_total`, `openpay_outbox_pending`, `openpay_outbox_dlq`, `openpay_outbox_replayed_total`). REST contracts and error responses (`400`/`401`/`403`/`404`/`409`/`503`) are formally specified in [docs/openapi.yaml](./docs/openapi.yaml) and verified across `17` routes by `scripts/check_contracts.py` in CI.
 - **BFF Aggregation, Circuit Breaker & Distributed Redis 7 Cache:** `GET /api/v1/bff/accounts/{id}/overview` (`bff/AccountOverviewBff.kt`) composes account balance, statement, ledger totals, and outbox counts behind a lightweight `CircuitBreaker` (`resilience/CircuitBreaker.kt`) and pluggable TTL `ResponseCache` (`cache/ResponseCache.kt`). Local zero-Docker runs default to `InMemoryTtlCache`; setting `REDIS_URL` enables fail-open `RedisResponseCache` (`cache/RedisResponseCache.kt`, Lettuce + `PSETEX`/`DEL`, `200 ms` timeout, `openpay_bff_cache_errors_total`), surfacing `X-Cache` (`HIT`/`MISS`/`BYPASS`) and `Cache-Control` headers with graceful partial degradation.
-- **Dual Admin Auth (`API_KEY_OR_JWT`) & On-Call Runbook:** Administrative routes accept either `X-Admin-Api-Key` or an HS256 `Authorization: Bearer <jwt>` requiring `scope: ledger:admin` (`security/JwtAuth.kt`, pure-JDK verification), paired with incident triage and recovery procedures in [docs/ONCALL_PLAYBOOK.md](./docs/ONCALL_PLAYBOOK.md).
+- **Dual Admin Auth (`API_KEY_OR_JWT` with HS256 & OIDC RS256/JWKS) & On-Call Runbook:** Administrative routes accept either `X-Admin-Api-Key` or an `Authorization: Bearer <jwt>` requiring `scope: ledger:admin` — supporting both HS256 (`OPENPAY_JWT_SECRET`) and OIDC RS256 via a cached JWKS endpoint (`OPENPAY_JWT_JWKS_URL`, `security/JwksKeyCache.kt`, pure-JDK verification with strict algorithm pinning). Paired with incident triage and recovery procedures in [docs/ONCALL_PLAYBOOK.md](./docs/ONCALL_PLAYBOOK.md) and LGPD/PII controls in [SECURITY.md](./SECURITY.md).
+- **Kubernetes Manifests (`k8s/`) & `kubeconform` CI:** Production-baseline manifests (`namespace.yaml`, `configmap.yaml`, `deployment.yaml` non-root with `readOnlyRootFilesystem: true`, `/health/live` & `/health/ready` probes, resource requests/limits, `service.yaml`, `hpa.yaml`, `pdb.yaml`, `networkpolicy.yaml`) validated strictly in CI with `kubeconform -strict -summary k8s/`.
 - **Flyway Versioned Migrations & Real PostgreSQL 16 + Redis 7 CI:** `DatabaseFactory` runs Flyway (`V1__baseline.sql`, `V2__double_entry.sql`, `V3__compensating_refunds.sql`) automatically on PostgreSQL startup while keeping zero-Docker H2 `SchemaUtils.create` for local tests. The backend test suite runs on **JUnit 5** (`useJUnitPlatform()`) with **MockK** unit tests (`BffAndWebhookMockKTest`) and a Docker-gated **Testcontainers PostgreSQL 16** test (`TestcontainersPostgresIntegrationTest`, `postgres:16-alpine`). The `backend-postgres` GitHub Actions job validates the full backend suite (including Flyway history, append-only trigger immutability, `FOR UPDATE SKIP LOCKED` claiming, and live `RedisResponseCache` integration) against live `postgres:16` and `redis:7-alpine` service containers.
 
 ## KMP 3-Target Build Matrix
@@ -90,19 +91,19 @@ Room and `BundledSQLiteDriver` are isolated into the shared `roomMain` hierarchy
 
 | Module | Command | Tests | Notes |
 | --- | --- | --- | --- |
-| `backend/` | `./gradlew :backend:test` | **110** tests (23 suites) | JUnit 5 + MockK + Testcontainers: 107 run zero-Docker (101 H2 + 6 MockK) + 2 env-gated live tests (`FlywayMigrationTest` PG 16, `RedisResponseCacheTest` Redis 7) + 1 Docker-gated Testcontainers test (`TestcontainersPostgresIntegrationTest` — all 110 run in `backend-postgres` CI) |
+| `backend/` | `./gradlew :backend:test` | **116** tests (23 suites) | JUnit 5 + MockK + Testcontainers: 113 run zero-Docker (107 H2 + 6 MockK) + 2 env-gated live tests (`FlywayMigrationTest` PG 16, `RedisResponseCacheTest` Redis 7) + 1 Docker-gated Testcontainers test (`TestcontainersPostgresIntegrationTest` — all 116 run in `backend-postgres` CI) |
 | `shared/` | `./gradlew :shared:desktopTest` | **25** tests (4 suites) | 23 in `commonTest` (`OfflinePaymentQueueTest`, `PaymentRepositoryImplTest`, `HomeViewModelTest`) + 2 in `desktopTest` (`RoomMigrationAndPersistenceTest`) |
-| `admin/` | `cd admin && npm test` | **25** tests (10 suites) | `AdminApiKeyStore`, URL/header builders, `OutboxController`, `RefundController`, audit/error helpers |
-| Contracts | `python3 scripts/check_contracts.py` | **15** routes | Enforces parity across `Routes.kt`, `openapi.yaml`, `public-api-contract.md`, `architecture.md`, and `k6_ledger.js` |
+| `admin/` | `cd admin && npm test` | **30** tests (12 suites) | `AdminApiKeyStore`, URL/header builders, `OutboxController`, `RefundController`, `BffController`, audit/error helpers |
+| Contracts | `python3 scripts/check_contracts.py` | **17** routes | Enforces parity across `Routes.kt`, `openapi.yaml`, `public-api-contract.md`, `architecture.md`, and `k6_ledger.js` |
 
-**Total:** **160** automated tests across **37** suites (**110** backend + **25** shared + **25** admin) and **15** contract-checked REST routes.
+**Total:** **171** automated tests across **39** suites (**116** backend + **25** shared + **30** admin) and **17** contract-checked REST routes.
 
 ## Stack
 
 - **Server:** Kotlin 2.1, JDK 21, Ktor 3 (Server + CIO Client), kotlinx.serialization, Exposed, HikariCP, PostgreSQL 16, Redis 7 (optional via `REDIS_URL`, Lettuce)
 - **Clients:** Compose Multiplatform, kotlin-inject, Room (Android + Desktop), Ktor Client
 - **Admin:** Angular (standalone components), calls REST API
-- **Ops:** Multi-stage `backend/Dockerfile`, Docker Compose (Postgres 16 + Redis 7 + Backend), GitHub Actions CI (`build` + `backend-postgres`)
+- **Ops:** Multi-stage `backend/Dockerfile`, Docker Compose (Postgres 16 + Redis 7 + Backend), Kubernetes manifests (`k8s/`), GitHub Actions CI (`build` + `backend-postgres` + `kubeconform`)
 
 ## Prerequisites
 
@@ -175,6 +176,8 @@ Full OpenAPI 3.0 specification: [docs/openapi.yaml](./docs/openapi.yaml)
 | Method | Path | Description |
 |--------|------|-------------|
 | GET | `/health` | Readiness/liveness probe (`SELECT 1`; returns `503` if DB is down) |
+| GET | `/health/live` | Kubernetes liveness probe (`200` when Netty event loop is alive) |
+| GET | `/health/ready` | Kubernetes readiness probe (`SELECT 1`; returns `503` if DB is down) |
 | GET | `/metrics` | Prometheus scrape endpoint (Micrometer + OpenPay business metrics) |
 | GET | `/api/v1/accounts` | List accounts (including treasury & merchant clearing) |
 | GET | `/api/v1/accounts/{id}` | Account + cached balance |
@@ -194,11 +197,11 @@ Payment errors return JSON `{ "error": "..." }`: **400** for invalid amount (`<=
 
 ## Security
 
-Administrative routes (`GET /api/v1/payments/{id}`, `POST /api/v1/payments/{id}/refund`, `GET /api/v1/audit`, `GET /api/v1/admin/reconcile`, `GET /api/v1/admin/outbox`, `POST /api/v1/admin/outbox/{id}/replay`, and `PATCH /api/v1/accounts/{id}/status`) accept **either** `X-Admin-Api-Key` or an OAuth2/OIDC-compatible `Authorization: Bearer <jwt>` (HS256):
+Administrative routes (`GET /api/v1/payments/{id}`, `POST /api/v1/payments/{id}/refund`, `GET /api/v1/audit`, `GET /api/v1/admin/reconcile`, `GET /api/v1/admin/outbox`, `POST /api/v1/admin/outbox/{id}/replay`, and `PATCH /api/v1/accounts/{id}/status`) accept **either** `X-Admin-Api-Key` or an OAuth2/OIDC-compatible `Authorization: Bearer <jwt>` (HS256 or RS256/JWKS):
 
-- **Fail-closed default:** When neither `OPENPAY_ADMIN_API_KEY` nor `OPENPAY_JWT_SECRET` is set, the backend logs a warning and rejects administrative requests with **`503 Service Unavailable`** unless `OPENPAY_ALLOW_INSECURE_ADMIN=true` is explicitly set for local development or demos.
+- **Fail-closed default:** When `OPENPAY_ADMIN_API_KEY`, `OPENPAY_JWT_SECRET`, and `OPENPAY_JWT_JWKS_URL` are all unset, the backend logs a warning and rejects administrative requests with **`503 Service Unavailable`** unless `OPENPAY_ALLOW_INSECURE_ADMIN=true` is explicitly set for local development or demos.
 - **API key verification:** When `OPENPAY_ADMIN_API_KEY` is configured, missing credentials receive **`401 Unauthorized`**, invalid keys receive **`403 Forbidden`**, and keys are verified using SHA-256 + `MessageDigest.isEqual` to avoid leaking key bytes or length via timing.
-- **JWT Bearer verification (`security/JwtAuth.kt`):** Pure-JDK HS256 verifier (zero external IdP or dependencies required) using `OPENPAY_JWT_SECRET` and optional `OPENPAY_JWT_ISSUER` / `OPENPAY_JWT_AUDIENCE`. Strictly pins `alg: "HS256"` (rejects `alg: "none"` and other algorithms), verifies HMAC-SHA256 in constant time, validates `exp` (required), `nbf`, `iss`, and `aud` (`401`), and requires `ledger:admin` in space-delimited `scope` (`403`).
+- **JWT Bearer verification (`security/JwtAuth.kt` & `security/JwksKeyCache.kt`):** Pure-JDK verifier (zero external dependencies) supporting HS256 (`OPENPAY_JWT_SECRET`) and OIDC RS256 (`OPENPAY_JWT_JWKS_URL`, bounded-TTL cache with single refresh on unknown `kid`), plus optional `OPENPAY_JWT_ISSUER` / `OPENPAY_JWT_AUDIENCE`. Strictly pins `alg` to the configured mode (rejects `alg: "none"` and HMAC-vs-RSA confusion), validates `exp` (required), `nbf`, `iss`, and `aud` (`401`), and requires `ledger:admin` in space-delimited `scope` (`403`).
 - **Audit actor attribution:** API-key operations record `admin:api-key` (or `admin:api-key:<sanitized>` from optional `X-Admin-Actor`); JWT operations record `admin:jwt:<sanitized-sub>` (falling back to `admin:jwt` when `sub` is absent; `X-Admin-Actor` never overrides the signed `sub`). Values are stripped to `[A-Za-z0-9._:@-]` and capped at 64 characters. In insecure dev mode, `admin:insecure-dev` is recorded.
 - **Docker Compose dev default:** `docker-compose.yml` sets `OPENPAY_ADMIN_API_KEY=dev-only-change-me` (explicit non-secret example) and `OPENPAY_ALLOW_INSECURE_ADMIN=false`. Override `OPENPAY_ADMIN_API_KEY` in any shared or deployed environment.
 - **Operational routes:** `/health`, `/metrics`, and read-only wallet endpoints remain accessible without the admin key in this demo configuration; restrict `/metrics` at the ingress/network layer in production.
@@ -213,7 +216,7 @@ See [SECURITY.md](./SECURITY.md) for the full security policy and vulnerability 
 - **`Idempotency-Key` semantics:** Resolved from the non-blank `Idempotency-Key` header (falling back to body `idempotencyKey`). Replays must match `(accountId, amountCents, type)` or return `409 Conflict`. Concurrent `23505` races roll back cleanly and re-read the winning transaction.
 - **HMAC-SHA256 webhooks & Dead-Letter Queue (DLQ):** `HmacSigner` signs webhook payloads as `sha256=<hex>` and verifies with constant-time `MessageDigest.isEqual`. `WebhookDispatcher` claims rows via `claimPending` (`FOR UPDATE SKIP LOCKED` on PostgreSQL + lease window), applies deterministic exponential backoff via `RetryPolicy` (`min(maxDelayMs, baseDelayMs * 2^(attempt - 1))`), and transitions exhausted rows to `DEAD_LETTER`.
 - **Offline-first KMP store-and-forward queue:** `OfflinePaymentQueue` in `shared/src/commonMain` is wired into `PaymentRepositoryImpl` and `HomeViewModel`, using pure Kotlin (`kotlinx.serialization` + `kotlinx.datetime`) across Android, Desktop, and Wasm with FIFO ordering, `idempotencyKey` deduplication, exponential backoff, DLQ with manual recovery actions (`Retry DLQ` / `Clear DLQ`, plus per-key discard), and `exportJson()`/`importJson()` snapshots persisted to Room (`offline_queue_snapshots`, `MIGRATION_1_2`) on Android/Desktop and `MemoryLocalStore` on Wasm.
-- **API contract tracking:** Formal REST spec in [docs/openapi.yaml](./docs/openapi.yaml) plus cross-layer contract notes in [docs/public-api-contract.md](./docs/public-api-contract.md), verified across `15` routes by `scripts/check_contracts.py`.
+- **API contract tracking:** Formal REST spec in [docs/openapi.yaml](./docs/openapi.yaml) plus cross-layer contract notes in [docs/public-api-contract.md](./docs/public-api-contract.md), verified across `17` routes by `scripts/check_contracts.py`.
 
 ### Load testing with `k6`
 
