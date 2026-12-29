@@ -179,11 +179,12 @@ Payment errors return JSON `{ "error": "..." }`: **400** for invalid amount (`<=
 
 ## Security
 
-Administrative routes (`GET /api/v1/payments/{id}`, `POST /api/v1/payments/{id}/refund`, `GET /api/v1/audit`, `GET /api/v1/admin/reconcile`, `GET /api/v1/admin/outbox`, `POST /api/v1/admin/outbox/{id}/replay`, and `PATCH /api/v1/accounts/{id}/status`) are protected by `X-Admin-Api-Key`:
+Administrative routes (`GET /api/v1/payments/{id}`, `POST /api/v1/payments/{id}/refund`, `GET /api/v1/audit`, `GET /api/v1/admin/reconcile`, `GET /api/v1/admin/outbox`, `POST /api/v1/admin/outbox/{id}/replay`, and `PATCH /api/v1/accounts/{id}/status`) accept **either** `X-Admin-Api-Key` or an OAuth2/OIDC-compatible `Authorization: Bearer <jwt>` (HS256):
 
-- **Fail-closed default:** When `OPENPAY_ADMIN_API_KEY` is unset, the backend logs a warning and rejects administrative requests with **`503 Service Unavailable`** unless `OPENPAY_ALLOW_INSECURE_ADMIN=true` is explicitly set for local development or demos.
-- **Constant-time verification:** When `OPENPAY_ADMIN_API_KEY` is configured, requests without a key receive **`401 Unauthorized`**, invalid keys receive **`403 Forbidden`**, and keys are verified using SHA-256 + `MessageDigest.isEqual` to avoid leaking key bytes or length via timing.
-- **Audit actor attribution:** Mutating admin operations record `admin:api-key` (or `admin:api-key:<sanitized>` when an optional `X-Admin-Actor` header is supplied, stripped to `[A-Za-z0-9._:@-]` and capped at 64 characters). In insecure dev mode, `admin:insecure-dev` is recorded.
+- **Fail-closed default:** When neither `OPENPAY_ADMIN_API_KEY` nor `OPENPAY_JWT_SECRET` is set, the backend logs a warning and rejects administrative requests with **`503 Service Unavailable`** unless `OPENPAY_ALLOW_INSECURE_ADMIN=true` is explicitly set for local development or demos.
+- **API key verification:** When `OPENPAY_ADMIN_API_KEY` is configured, missing credentials receive **`401 Unauthorized`**, invalid keys receive **`403 Forbidden`**, and keys are verified using SHA-256 + `MessageDigest.isEqual` to avoid leaking key bytes or length via timing.
+- **JWT Bearer verification (`security/JwtAuth.kt`):** Pure-JDK HS256 verifier (zero external IdP or dependencies required) using `OPENPAY_JWT_SECRET` and optional `OPENPAY_JWT_ISSUER` / `OPENPAY_JWT_AUDIENCE`. Strictly pins `alg: "HS256"` (rejects `alg: "none"` and other algorithms), verifies HMAC-SHA256 in constant time, validates `exp` (required), `nbf`, `iss`, and `aud` (`401`), and requires `ledger:admin` in space-delimited `scope` (`403`).
+- **Audit actor attribution:** API-key operations record `admin:api-key` (or `admin:api-key:<sanitized>` from optional `X-Admin-Actor`); JWT operations record `admin:jwt:<sanitized-sub>` (falling back to `admin:jwt` when `sub` is absent; `X-Admin-Actor` never overrides the signed `sub`). Values are stripped to `[A-Za-z0-9._:@-]` and capped at 64 characters. In insecure dev mode, `admin:insecure-dev` is recorded.
 - **Docker Compose dev default:** `docker-compose.yml` sets `OPENPAY_ADMIN_API_KEY=dev-only-change-me` (explicit non-secret example) and `OPENPAY_ALLOW_INSECURE_ADMIN=false`. Override `OPENPAY_ADMIN_API_KEY` in any shared or deployed environment.
 - **Operational routes:** `/health`, `/metrics`, and read-only wallet endpoints remain accessible without the admin key in this demo configuration; restrict `/metrics` at the ingress/network layer in production.
 - **Correlation ID & structured logs:** Every HTTP request validates `X-Request-Id` against `^[A-Za-z0-9._-]{1,64}$` (replacing missing, duplicated, or malformed values with a generated UUID to prevent log injection), echoes it on the response, records structured access logs (`requestId`, `method`, `path`, `status`, `durationMs`) without sensitive headers or payloads, and propagates `requestId` into `payment.completed` and `PAYMENT_REFUNDED` outbox event payloads.
@@ -245,6 +246,7 @@ The backend installs Ktor `MicrometerMetrics` backed by `PrometheusMeterRegistry
 ## Docs
 
 - [Security Policy](./SECURITY.md)
+- [On-Call Playbook](./docs/ONCALL_PLAYBOOK.md)
 - [OpenAPI 3.0 Spec](./docs/openapi.yaml)
 - [Architecture](./docs/architecture.md)
 - [ADR 001 — Offline-first statement](./docs/adr/001-offline-first-statement.md)

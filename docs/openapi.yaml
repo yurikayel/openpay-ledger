@@ -217,6 +217,7 @@ paths:
       operationId: updateAccountStatus
       security:
         - ApiKeyAuth: []
+        - BearerAuth: []
       parameters:
         - $ref: '#/components/parameters/AccountId'
         - $ref: '#/components/parameters/AdminActor'
@@ -236,13 +237,13 @@ paths:
               schema:
                 $ref: '#/components/schemas/ApiError'
         '401':
-          description: Missing or blank X-Admin-Api-Key header
+          description: Missing, malformed, or expired admin credentials (X-Admin-Api-Key or Bearer JWT)
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ApiError'
         '403':
-          description: Invalid X-Admin-Api-Key header
+          description: Invalid X-Admin-Api-Key header or JWT missing required ledger:admin scope
           content:
             application/json:
               schema:
@@ -321,6 +322,7 @@ paths:
       operationId: getPaymentSummary
       security:
         - ApiKeyAuth: []
+        - BearerAuth: []
       parameters:
         - name: id
           in: path
@@ -343,13 +345,13 @@ paths:
               schema:
                 $ref: '#/components/schemas/ApiError'
         '401':
-          description: Missing or blank X-Admin-Api-Key header
+          description: Missing, malformed, or expired admin credentials (X-Admin-Api-Key or Bearer JWT)
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ApiError'
         '403':
-          description: Invalid X-Admin-Api-Key header
+          description: Invalid X-Admin-Api-Key header or JWT missing required ledger:admin scope
           content:
             application/json:
               schema:
@@ -380,6 +382,7 @@ paths:
       operationId: refundPayment
       security:
         - ApiKeyAuth: []
+        - BearerAuth: []
       parameters:
         - name: id
           in: path
@@ -421,13 +424,13 @@ paths:
               schema:
                 $ref: '#/components/schemas/ApiError'
         '401':
-          description: Missing or blank X-Admin-Api-Key header
+          description: Missing, malformed, or expired admin credentials (X-Admin-Api-Key or Bearer JWT)
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ApiError'
         '403':
-          description: Invalid X-Admin-Api-Key header
+          description: Invalid X-Admin-Api-Key header or JWT missing required ledger:admin scope
           content:
             application/json:
               schema:
@@ -460,6 +463,7 @@ paths:
       operationId: listAuditEvents
       security:
         - ApiKeyAuth: []
+        - BearerAuth: []
       parameters:
         - name: limit
           in: query
@@ -503,13 +507,13 @@ paths:
               schema:
                 $ref: '#/components/schemas/ApiError'
         '401':
-          description: Missing or blank X-Admin-Api-Key header
+          description: Missing, malformed, or expired admin credentials (X-Admin-Api-Key or Bearer JWT)
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ApiError'
         '403':
-          description: Invalid X-Admin-Api-Key header
+          description: Invalid X-Admin-Api-Key header or JWT missing required ledger:admin scope
           content:
             application/json:
               schema:
@@ -532,6 +536,7 @@ paths:
       operationId: reconcileLedger
       security:
         - ApiKeyAuth: []
+        - BearerAuth: []
       responses:
         '200':
           description: Reconciliation report
@@ -540,13 +545,13 @@ paths:
               schema:
                 $ref: '#/components/schemas/ReconciliationReportDto'
         '401':
-          description: Missing or blank X-Admin-Api-Key header
+          description: Missing, malformed, or expired admin credentials (X-Admin-Api-Key or Bearer JWT)
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ApiError'
         '403':
-          description: Invalid X-Admin-Api-Key header
+          description: Invalid X-Admin-Api-Key header or JWT missing required ledger:admin scope
           content:
             application/json:
               schema:
@@ -568,6 +573,7 @@ paths:
       operationId: listOutboxEvents
       security:
         - ApiKeyAuth: []
+        - BearerAuth: []
       parameters:
         - name: status
           in: query
@@ -600,13 +606,13 @@ paths:
               schema:
                 $ref: '#/components/schemas/ApiError'
         '401':
-          description: Missing or blank X-Admin-Api-Key header
+          description: Missing, malformed, or expired admin credentials (X-Admin-Api-Key or Bearer JWT)
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ApiError'
         '403':
-          description: Invalid X-Admin-Api-Key header
+          description: Invalid X-Admin-Api-Key header or JWT missing required ledger:admin scope
           content:
             application/json:
               schema:
@@ -628,6 +634,7 @@ paths:
       operationId: replayOutboxEvent
       security:
         - ApiKeyAuth: []
+        - BearerAuth: []
       parameters:
         - name: id
           in: path
@@ -650,13 +657,13 @@ paths:
               schema:
                 $ref: '#/components/schemas/ApiError'
         '401':
-          description: Missing or blank X-Admin-Api-Key header
+          description: Missing, malformed, or expired admin credentials (X-Admin-Api-Key or Bearer JWT)
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ApiError'
         '403':
-          description: Invalid X-Admin-Api-Key header
+          description: Invalid X-Admin-Api-Key header or JWT missing required ledger:admin scope
           content:
             application/json:
               schema:
@@ -688,8 +695,18 @@ components:
       name: X-Admin-Api-Key
       description: |
         Admin API key configured via `OPENPAY_ADMIN_API_KEY`. Compared in constant time using
-        SHA-256 + `MessageDigest.isEqual`. When unset, admin endpoints fail closed with `503`
-        unless `OPENPAY_ALLOW_INSECURE_ADMIN=true` is explicitly enabled for local development.
+        SHA-256 + `MessageDigest.isEqual`. When neither `OPENPAY_ADMIN_API_KEY` nor
+        `OPENPAY_JWT_SECRET` is set, admin endpoints fail closed with `503` unless
+        `OPENPAY_ALLOW_INSECURE_ADMIN=true` is explicitly enabled for local development.
+    BearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: |
+        OAuth2/OIDC-compatible HS256 JWT Bearer token verified by `security/JwtAuth.kt` against
+        `OPENPAY_JWT_SECRET` (plus optional `OPENPAY_JWT_ISSUER` and `OPENPAY_JWT_AUDIENCE`).
+        Pins `alg: "HS256"`, validates `exp` (required), `nbf`, `iss`, and `aud` (`401`), and
+        requires `ledger:admin` in the space-delimited `scope` claim (`403`).
 
   parameters:
     AccountId:
@@ -725,8 +742,9 @@ components:
       in: header
       required: false
       description: |
-        Optional operator identifier recorded in `audit_events.actor` (sanitized to
-        `[A-Za-z0-9._:@-]` and truncated to 64 characters).
+        Optional operator identifier recorded in `audit_events.actor` for API-key auth
+        (sanitized to `[A-Za-z0-9._:@-]` and truncated to 64 characters). Ignored when
+        authenticated via Bearer JWT, which records the sanitized `sub` claim instead.
       schema:
         type: string
         maxLength: 64

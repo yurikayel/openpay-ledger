@@ -19,6 +19,7 @@ import com.openpay.ledger.backend.routes.configureMetricsRoutes
 import com.openpay.ledger.backend.routes.configurePaymentRoutes
 import com.openpay.ledger.backend.security.AdminAuth
 import com.openpay.ledger.backend.security.AdminAuthConfig
+import com.openpay.ledger.backend.security.JwtAuth
 import com.openpay.ledger.backend.webhook.KtorWebhookTransport
 import com.openpay.ledger.backend.webhook.OutboxWorker
 import com.openpay.ledger.backend.webhook.OutboxWorkerConfig
@@ -72,6 +73,7 @@ fun Application.module(
     metrics: LedgerMetrics = defaultLedgerMetrics(outboxRepository),
     adminAuthConfig: AdminAuthConfig = AdminAuthConfig.fromEnv(),
     accountOverviewBff: AccountOverviewBff? = null,
+    jwtClock: () -> Long = JwtAuth::defaultClock,
 ) {
     adminAuthConfig.logStartupPolicy(logger)
     val ledger = LedgerRepository()
@@ -104,6 +106,7 @@ fun Application.module(
             allowHost("127.0.0.1:$port", schemes = listOf("http"))
         }
         allowHeader(HttpHeaders.ContentType)
+        allowHeader(HttpHeaders.Authorization)
         allowHeader("Idempotency-Key")
         allowHeader(AdminAuth.HEADER_ADMIN_API_KEY)
         allowHeader(AdminAuth.HEADER_ADMIN_ACTOR)
@@ -131,18 +134,20 @@ fun Application.module(
         configureHealthRoutes(dbHealthCheck = dbHealthCheck)
         configureMetricsRoutes(metrics = metrics)
         configureBffRoutes(bff = bff)
-        configureAccountRoutes(adminAuthConfig = adminAuthConfig)
+        configureAccountRoutes(adminAuthConfig = adminAuthConfig, jwtClock = jwtClock)
         configurePaymentRoutes(
             payments = payments,
             refunds = refunds,
             metrics = metrics,
             adminAuthConfig = adminAuthConfig,
+            jwtClock = jwtClock,
         )
         configureAdminRoutes(
             ledger = ledger,
             outbox = outboxRepository,
             metrics = metrics,
             adminAuthConfig = adminAuthConfig,
+            jwtClock = jwtClock,
         )
     }
     wireOutboxWorker(outboxWorkerConfig, outboxRepository)

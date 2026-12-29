@@ -10,6 +10,8 @@ import java.security.MessageDigest
 
 enum class AdminAuthMode {
     API_KEY,
+    JWT,
+    API_KEY_OR_JWT,
     INSECURE_DEV,
     FAIL_CLOSED,
 }
@@ -17,13 +19,16 @@ enum class AdminAuthMode {
 data class AdminAuthConfig(
     val apiKey: String? = null,
     val allowInsecureAdmin: Boolean = false,
+    val jwt: JwtAuthConfig = JwtAuthConfig(),
 ) {
     val normalizedApiKey: String?
         get() = apiKey?.trim()?.takeIf { it.isNotEmpty() }
 
     val mode: AdminAuthMode
         get() = when {
+            normalizedApiKey != null && jwt.enabled -> AdminAuthMode.API_KEY_OR_JWT
             normalizedApiKey != null -> AdminAuthMode.API_KEY
+            jwt.enabled -> AdminAuthMode.JWT
             allowInsecureAdmin -> AdminAuthMode.INSECURE_DEV
             else -> AdminAuthMode.FAIL_CLOSED
         }
@@ -32,18 +37,38 @@ data class AdminAuthConfig(
         when (mode) {
             AdminAuthMode.API_KEY ->
                 logger.info("Admin API key authentication enabled ({}).", AdminAuth.HEADER_ADMIN_API_KEY)
+            AdminAuthMode.JWT ->
+                logJwtEnabled(logger, "Admin JWT Bearer authentication enabled ({}).")
+            AdminAuthMode.API_KEY_OR_JWT -> {
+                logger.info("Admin API key authentication enabled ({}).", AdminAuth.HEADER_ADMIN_API_KEY)
+                logJwtEnabled(logger, "Admin JWT Bearer authentication also enabled ({}).")
+            }
             AdminAuthMode.INSECURE_DEV ->
                 logger.warn(
-                    "Admin auth running in INSECURE DEV mode ({}=true and {} is unset). Do not use in production.",
+                    "Admin auth running in INSECURE DEV mode ({}=true; {} and {} are unset). Do not use in production.",
                     ENV_ALLOW_INSECURE_ADMIN,
                     ENV_ADMIN_API_KEY,
+                    JwtAuthConfig.ENV_JWT_SECRET,
                 )
             AdminAuthMode.FAIL_CLOSED ->
                 logger.warn(
-                    "{} is unset and {} is not true; administrative endpoints will fail closed (HTTP 503).",
+                    "{} and {} are unset and {} is not true; administrative endpoints will fail closed (HTTP 503).",
                     ENV_ADMIN_API_KEY,
+                    JwtAuthConfig.ENV_JWT_SECRET,
                     ENV_ALLOW_INSECURE_ADMIN,
                 )
+        }
+    }
+
+    private fun logJwtEnabled(logger: Logger, message: String) {
+        logger.info(message, JwtAuth.HEADER_AUTHORIZATION)
+        val secretBytes = jwt.normalizedSecret?.toByteArray(StandardCharsets.UTF_8)?.size ?: 0
+        if (secretBytes in 1 until JwtAuthConfig.RECOMMENDED_MIN_SECRET_BYTES) {
+            logger.warn(
+                "{} is shorter than the recommended {} bytes for HS256.",
+                JwtAuthConfig.ENV_JWT_SECRET,
+                JwtAuthConfig.RECOMMENDED_MIN_SECRET_BYTES,
+            )
         }
     }
 
@@ -54,6 +79,7 @@ data class AdminAuthConfig(
         fun fromEnv(env: Map<String, String> = System.getenv()): AdminAuthConfig = AdminAuthConfig(
             apiKey = env[ENV_ADMIN_API_KEY]?.trim()?.takeIf { it.isNotEmpty() },
             allowInsecureAdmin = env[ENV_ALLOW_INSECURE_ADMIN].equals("true", ignoreCase = true),
+            jwt = JwtAuthConfig.fromEnv(env),
         )
     }
 }
@@ -67,6 +93,7 @@ object AdminAuth {
     const val HEADER_ADMIN_API_KEY = "X-Admin-Api-Key"
     const val HEADER_ADMIN_ACTOR = "X-Admin-Actor"
     const val ACTOR_API_KEY = "admin:api-key"
+    const val ACTOR_JWT = "admin:jwt"
     const val ACTOR_INSECURE_DEV = "admin:insecure-dev"
     const val MAX_ACTOR_LENGTH = 64
 
@@ -76,6 +103,8 @@ object AdminAuth {
         config: AdminAuthConfig,
         providedKey: String?,
         rawActorHeader: String?,
+        authorizationHeader: String? = null,
+        clock: () -> Long = JwtAuth::defaultClock,
     ): AdminAuthResult = when (config.mode) {
         AdminAuthMode.FAIL_CLOSED -> AdminAuthResult.Rejected(
             status = HttpStatusCode.ServiceUnavailable,
@@ -88,6 +117,18 @@ object AdminAuth {
             expectedKey = config.normalizedApiKey.orEmpty(),
             providedKey = providedKey,
             rawActorHeader = rawActorHeader,
+        )
+        AdminAuthMode.JWT -> evaluateBearerJwt(
+            jwtConfig = config.jwt,
+            authorizationHeader = authorizationHeader,
+            clock = clock,
+        )
+        AdminAuthMode.API_KEY_OR_JWT -> evaluateApiKeyOrJwt(
+            config = config,
+            providedKey = providedKey,
+            rawActorHeader = rawActorHeader,
+            authorizationHeader = authorizationHeader,
+            clock = clock,
         )
     }
 
@@ -108,6 +149,53 @@ object AdminAuth {
             ?: return baseActor
         val combined = "$baseActor:$cleaned"
         return if (combined.length <= MAX_ACTOR_LENGTH) combined else combined.substring(0, MAX_ACTOR_LENGTH)
+    }
+
+    private fun evaluateApiKeyOrJwt(
+        config: AdminAuthConfig,
+        providedKey: String?,
+        rawActorHeader: String?,
+        authorizationHeader: String?,
+        clock: () -> Long,
+    ): AdminAuthResult = when {
+        !providedKey.isNullOrBlank() -> evaluateApiKey(
+            expectedKey = config.normalizedApiKey.orEmpty(),
+            providedKey = providedKey,
+            rawActorHeader = rawActorHeader,
+        )
+        !authorizationHeader.isNullOrBlank() -> evaluateBearerJwt(
+            jwtConfig = config.jwt,
+            authorizationHeader = authorizationHeader,
+            clock = clock,
+        )
+        else -> AdminAuthResult.Rejected(
+            status = HttpStatusCode.Unauthorized,
+            message = "Missing $HEADER_ADMIN_API_KEY or ${JwtAuth.HEADER_AUTHORIZATION} Bearer token",
+        )
+    }
+
+    private fun evaluateBearerJwt(
+        jwtConfig: JwtAuthConfig,
+        authorizationHeader: String?,
+        clock: () -> Long,
+    ): AdminAuthResult {
+        if (authorizationHeader.isNullOrBlank()) {
+            return AdminAuthResult.Rejected(
+                status = HttpStatusCode.Unauthorized,
+                message = "Missing ${JwtAuth.HEADER_AUTHORIZATION} Bearer token",
+            )
+        }
+        val token = JwtAuth.extractBearerToken(authorizationHeader)
+            ?: return AdminAuthResult.Rejected(
+                status = HttpStatusCode.Unauthorized,
+                message = "Invalid ${JwtAuth.HEADER_AUTHORIZATION} header scheme",
+            )
+        return when (val result = JwtAuth.verify(token, jwtConfig, clock)) {
+            is JwtVerificationResult.Valid ->
+                AdminAuthResult.Authorized(actor = formatActor(ACTOR_JWT, result.claims.subject))
+            is JwtVerificationResult.Rejected ->
+                AdminAuthResult.Rejected(status = result.status, message = result.message)
+        }
     }
 
     private fun evaluateApiKey(
@@ -136,12 +224,17 @@ object AdminAuth {
         MessageDigest.getInstance("SHA-256").digest(value.toByteArray(StandardCharsets.UTF_8))
 }
 
-suspend fun ApplicationCall.authorizeAdmin(config: AdminAuthConfig): String? =
+suspend fun ApplicationCall.authorizeAdmin(
+    config: AdminAuthConfig,
+    jwtClock: () -> Long = JwtAuth::defaultClock,
+): String? =
     when (
         val result = AdminAuth.evaluate(
             config = config,
             providedKey = request.headers[AdminAuth.HEADER_ADMIN_API_KEY],
             rawActorHeader = request.headers[AdminAuth.HEADER_ADMIN_ACTOR],
+            authorizationHeader = request.headers[JwtAuth.HEADER_AUTHORIZATION],
+            clock = jwtClock,
         )
     ) {
         is AdminAuthResult.Authorized -> result.actor

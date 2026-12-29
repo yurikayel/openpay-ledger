@@ -114,13 +114,14 @@ di/             kotlin-inject components (expect/actual engines)
 - **Timeout & Circuit Breaker (`resilience/CircuitBreaker.kt`):** Each non-critical section executes under a per-section `withTimeout` (`1_500 ms` default) inside a coroutine-safe (`Mutex`) `CircuitBreaker` (`CLOSED -> OPEN -> HALF_OPEN -> CLOSED`, injected `clock` for deterministic tests). Timeouts count as downstream failures while external coroutine cancellations release in-flight `HALF_OPEN` probes without tripping the breaker. Failing or open sections degrade gracefully to `200 OK` with `partial = true` and `degradedSections` instead of cascading `500`.
 - **Pluggable Cache (`cache/ResponseCache.kt`):** The BFF depends on the async-friendly `ResponseCache` interface (`get` / `put` / `invalidate`, cache key `bff:overview:{id}:{limit}`, `5_000 ms` TTL). The **default implementation is a bounded `InMemoryTtlCache`** (per-instance LRU eviction + TTL + injected `clock`, zero external Redis required); a distributed **Redis adapter is a planned future implementation** for multi-replica deployments. Partial (`partial = true`) responses are never stored in cache and return `Cache-Control: no-store`.
 
-### Security (`AdminAuth.kt`)
+### Security (`AdminAuth.kt` & `JwtAuth.kt`)
 
 - Protected routes: `GET /api/v1/payments/{id}`, `POST /api/v1/payments/{id}/refund`, `PATCH /api/v1/accounts/{id}/status`, `GET /api/v1/audit`, `GET /api/v1/admin/reconcile`, `GET /api/v1/admin/outbox`, and `POST /api/v1/admin/outbox/{id}/replay`.
-- **Fail-closed default:** If `OPENPAY_ADMIN_API_KEY` is unset, admin requests return `503 Service Unavailable` unless `OPENPAY_ALLOW_INSECURE_ADMIN=true` is explicitly enabled for local development.
-- **Constant-time verification:** Provided `X-Admin-Api-Key` headers are compared via SHA-256 digests and `MessageDigest.isEqual` (`401` when missing/blank, `403` when invalid).
-- **Audit actor attribution:** Optional `X-Admin-Actor` is sanitized to `[A-Za-z0-9._:@-]` and capped at 64 characters before recording in `audit_events`.
-- **CORS:** Restricted to `localhost` and `127.0.0.1` development ports; exposes `X-Request-Id` and allows `Idempotency-Key`, `X-Admin-Api-Key`, `X-Admin-Actor`, and `X-Request-Id`.
+- **Dual auth (API Key or HS256 JWT Bearer):** Accepts either `X-Admin-Api-Key` (SHA-256 + `MessageDigest.isEqual` constant-time verification against `OPENPAY_ADMIN_API_KEY`) **or** `Authorization: Bearer <jwt>` verified by pure-JDK HMAC-SHA256 (`JwtAuth.kt`) against `OPENPAY_JWT_SECRET` (plus optional `OPENPAY_JWT_ISSUER` and `OPENPAY_JWT_AUDIENCE`). Zero external IdP or extra dependencies required.
+- **JWT pinning & claims:** Header `alg` is pinned strictly to `"HS256"` (rejects `"none"` and other algorithms); signature is checked with `MessageDigest.isEqual` before trusting claims; numeric `exp` is required; `nbf`, `iss`, and `aud` (string or array) are validated (`401`); missing `ledger:admin` in space-delimited `scope` returns `403`.
+- **Fail-closed default:** If neither `OPENPAY_ADMIN_API_KEY` nor `OPENPAY_JWT_SECRET` is set, admin requests return `503 Service Unavailable` unless `OPENPAY_ALLOW_INSECURE_ADMIN=true` is explicitly enabled for local development.
+- **Audit actor attribution:** API-key requests record `admin:api-key` (or `admin:api-key:<sanitized>` from optional `X-Admin-Actor`); JWT requests record `admin:jwt:<sanitized-sub>` (falling back to `admin:jwt` when `sub` is absent; `X-Admin-Actor` never overrides the signed `sub` claim). Sanitized to `[A-Za-z0-9._:@-]` and capped at 64 characters.
+- **CORS:** Restricted to `localhost` and `127.0.0.1` development ports; exposes `X-Request-Id` and `X-Cache`, and allows `Authorization`, `Idempotency-Key`, `X-Admin-Api-Key`, `X-Admin-Actor`, and `X-Request-Id`.
 
 ### Transactional Payment & Double-Entry Ledger
 
@@ -164,12 +165,12 @@ Formal contract: [openapi.yaml](./openapi.yaml) (verified together with `docs/pu
 | `GET` | `/api/v1/accounts/{id}/statement` | Public | Account transactions (newest first, bounded `limit`/`offset`, `created_at DESC, id DESC`, `404` unknown) |
 | `GET` | `/api/v1/accounts/{id}/journal` | Public | Double-entry journal entries (bounded `limit`/`offset`, `created_at DESC, id DESC`) and full-account totals |
 | `POST` | `/api/v1/payments` | Public | Atomic idempotent debit (`Idempotency-Key`, `X-Request-Id`) |
-| `GET` | `/api/v1/payments/{id}` | `X-Admin-Api-Key` | Payment summary lookup (no `idempotencyKey`) |
-| `POST` | `/api/v1/payments/{id}/refund` | `X-Admin-Api-Key` | Atomic idempotent compensating refund (audited, `PAYMENT_REFUNDED` outbox) |
-| `GET` | `/api/v1/audit` | `X-Admin-Api-Key` | Audit trail (newest first, bounded & filterable) |
-| `PATCH` | `/api/v1/accounts/{id}/status` | `X-Admin-Api-Key` | Block/unblock account (audited) |
-| `GET` | `/api/v1/admin/reconcile` | `X-Admin-Api-Key` | Reconcile cached balances vs. `ledger_lines` |
-| `GET` | `/api/v1/admin/outbox` | `X-Admin-Api-Key` | Outbox event summaries (bounded & status-filterable) |
-| `POST` | `/api/v1/admin/outbox/{id}/replay` | `X-Admin-Api-Key` | Requeue `DEAD_LETTER` event to `PENDING` (audited) |
+| `GET` | `/api/v1/payments/{id}` | `X-Admin-Api-Key` / Bearer JWT | Payment summary lookup (no `idempotencyKey`) |
+| `POST` | `/api/v1/payments/{id}/refund` | `X-Admin-Api-Key` / Bearer JWT | Atomic idempotent compensating refund (audited, `PAYMENT_REFUNDED` outbox) |
+| `GET` | `/api/v1/audit` | `X-Admin-Api-Key` / Bearer JWT | Audit trail (newest first, bounded & filterable) |
+| `PATCH` | `/api/v1/accounts/{id}/status` | `X-Admin-Api-Key` / Bearer JWT | Block/unblock account (audited) |
+| `GET` | `/api/v1/admin/reconcile` | `X-Admin-Api-Key` / Bearer JWT | Reconcile cached balances vs. `ledger_lines` |
+| `GET` | `/api/v1/admin/outbox` | `X-Admin-Api-Key` / Bearer JWT | Outbox event summaries (bounded & status-filterable) |
+| `POST` | `/api/v1/admin/outbox/{id}/replay` | `X-Admin-Api-Key` / Bearer JWT | Requeue `DEAD_LETTER` event to `PENDING` (audited) |
 
 \* Restrict `/metrics` at the ingress/network layer in production deployments.
