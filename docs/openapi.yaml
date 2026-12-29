@@ -42,7 +42,8 @@ paths:
         `openpay_payments_total{outcome="accepted|idempotent|insufficient_funds|conflict|invalid"}`,
         `openpay_refunds_total{status="accepted|idempotent|conflict|not_found|invalid"}`,
         `openpay_credits_total`, `openpay_outbox_pending`, `openpay_outbox_dlq`,
-        and `openpay_outbox_replayed_total`.
+        `openpay_outbox_replayed_total`, `openpay_bff_requests_total{cache="hit|miss",partial="true|false"}`,
+        and `openpay_bff_degraded_sections_total{section="statement|journal|outbox"}`.
       operationId: getMetrics
       responses:
         '200':
@@ -51,6 +52,63 @@ paths:
             text/plain; version=0.0.4:
               schema:
                 type: string
+
+  /api/v1/bff/accounts/{id}/overview:
+    get:
+      summary: Aggregate account overview via parallel BFF fan-out with resilience and short TTL cache
+      description: |
+        Public read endpoint (matching `/api/v1/accounts/{id}/statement` and `/api/v1/accounts/{id}/journal`)
+        that aggregates account details (critical; `404` if missing) with parallel `coroutineScope { async }`
+        reads for recent bounded transactions, full-account double-entry ledger totals, and outbox event
+        counts grouped by status. Each non-critical section runs under a per-section `withTimeout` and
+        coroutine-safe `CircuitBreaker`; failures or timeouts degrade gracefully to `200 OK` with
+        `partial: true` and `degradedSections` instead of cascading `500`.
+
+        Responses use the pluggable `ResponseCache` seam (default: bounded `InMemoryTtlCache`, 5s TTL,
+        cache key `bff:overview:{id}:{limit}`; Redis is a future distributed adapter). Only complete
+        (`partial: false`) responses are cached; partial responses return `Cache-Control: no-store`.
+      operationId: getAccountOverviewBff
+      parameters:
+        - $ref: '#/components/parameters/AccountId'
+        - name: limit
+          in: query
+          required: false
+          description: Maximum number of recent transactions to return (default `10`, allowed range `1..50`).
+          schema:
+            type: integer
+            format: int32
+            minimum: 1
+            maximum: 50
+            default: 10
+      responses:
+        '200':
+          description: Aggregated account overview (complete or gracefully degraded)
+          headers:
+            X-Cache:
+              description: Cache status (`HIT` or `MISS`). Partial responses are never cached and always return `MISS`.
+              schema:
+                type: string
+                enum: [HIT, MISS]
+            Cache-Control:
+              description: '`private, max-age=5` for complete responses, or `no-store` for partial responses.'
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AccountOverviewDto'
+        '400':
+          description: Invalid account ID format or invalid/duplicate/out-of-range limit query parameter
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '404':
+          description: Account not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
 
   /api/v1/accounts:
     get:
@@ -1088,3 +1146,65 @@ components:
           format: int32
           minimum: 1
           maximum: 200
+
+    AccountJournalTotalsDto:
+      type: object
+      required: [debitTotalCents, creditTotalCents]
+      properties:
+        debitTotalCents:
+          type: integer
+          format: int64
+        creditTotalCents:
+          type: integer
+          format: int64
+
+    AccountOutboxSummaryDto:
+      type: object
+      required: [totalEvents, pendingCount, failedCount, sentCount, deadLetterCount]
+      properties:
+        totalEvents:
+          type: integer
+          format: int64
+        pendingCount:
+          type: integer
+          format: int64
+        failedCount:
+          type: integer
+          format: int64
+        sentCount:
+          type: integer
+          format: int64
+        deadLetterCount:
+          type: integer
+          format: int64
+
+    AccountOverviewDto:
+      type: object
+      required: [account, recentTransactions, partial, degradedSections, limit]
+      properties:
+        account:
+          $ref: '#/components/schemas/AccountDto'
+        recentTransactions:
+          type: array
+          items:
+            $ref: '#/components/schemas/TransactionDto'
+        journalTotals:
+          allOf:
+            - $ref: '#/components/schemas/AccountJournalTotalsDto'
+          nullable: true
+        outboxSummary:
+          allOf:
+            - $ref: '#/components/schemas/AccountOutboxSummaryDto'
+          nullable: true
+        partial:
+          type: boolean
+        degradedSections:
+          type: array
+          items:
+            type: string
+            enum: [statement, journal, outbox]
+        limit:
+          type: integer
+          format: int32
+          minimum: 1
+          maximum: 50

@@ -210,3 +210,29 @@ data class ReconciliationReportDto(
     val totalDebitCents: Long,
     val totalCreditCents: Long,
 )
+
+@Serializable
+data class AccountJournalTotalsDto(
+    val debitTotalCents: Long,
+    val creditTotalCents: Long,
+)
+
+@Serializable
+data class AccountOutboxSummaryDto(
+    val totalEvents: Long,
+    val pendingCount: Long,
+    val failedCount: Long,
+    val sentCount: Long,
+    val deadLetterCount: Long,
+)
+
+@Serializable
+data class AccountOverviewDto(
+    val account: AccountDto,
+    val recentTransactions: List<TransactionDto>,
+    val journalTotals: AccountJournalTotalsDto? = null,
+    val outboxSummary: AccountOutboxSummaryDto? = null,
+    val partial: Boolean,
+    val degradedSections: List<String>,
+    val limit: Int,
+)

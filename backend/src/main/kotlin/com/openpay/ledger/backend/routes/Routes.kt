@@ -1,6 +1,7 @@
 package com.openpay.ledger.backend.routes
 
 import com.openpay.ledger.backend.ApiError
+import com.openpay.ledger.backend.bff.AccountOverviewBff
 import com.openpay.ledger.backend.model.BlockAccountRequest
 import com.openpay.ledger.backend.model.HealthResponseDto
 import com.openpay.ledger.backend.model.OutboxEventListDto
@@ -21,6 +22,7 @@ import com.openpay.ledger.backend.repo.StatementRepository
 import com.openpay.ledger.backend.security.AdminAuthConfig
 import com.openpay.ledger.backend.security.authorizeAdmin
 import io.ktor.http.ContentType
+import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.application.ApplicationCall
 import io.ktor.server.plugins.callid.callId
@@ -132,6 +134,27 @@ fun Route.configureAccountRoutes(adminAuthConfig: AdminAuthConfig = AdminAuthCon
 fun Route.configureMetricsRoutes(metrics: LedgerMetrics) {
     get("/metrics") {
         call.respondText(metrics.scrape(), contentType = PROMETHEUS_CONTENT_TYPE)
+    }
+}
+
+fun Route.configureBffRoutes(bff: AccountOverviewBff) {
+    get("/api/v1/bff/accounts/{id}/overview") {
+        val accountId = parseUuidOrNull(call.parameters["id"])
+            ?: return@get call.respond(HttpStatusCode.BadRequest, ApiError("Invalid account id"))
+        val limit = parseLimitParam(
+            values = call.request.queryParameters.getAll("limit"),
+            defaultLimit = AccountOverviewBff.DEFAULT_LIMIT,
+            maxLimit = AccountOverviewBff.MAX_LIMIT,
+        )
+        val result = bff.getOverview(accountId, limit = limit)
+            ?: return@get call.respond(HttpStatusCode.NotFound, ApiError("Account not found"))
+        call.response.headers.append("X-Cache", result.cacheOutcome.name)
+        val maxAgeSeconds = (bff.cacheTtlMs / 1000L).coerceAtLeast(0L)
+        call.response.headers.append(
+            HttpHeaders.CacheControl,
+            if (result.overview.partial) "no-store" else "private, max-age=$maxAgeSeconds",
+        )
+        call.respond(HttpStatusCode.OK, result.overview)
     }
 }
 
