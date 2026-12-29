@@ -93,3 +93,18 @@ jobs:
           OPENPAY_TEST_JDBC_PASSWORD: openpay_test_password
           OPENPAY_TEST_REDIS_URL: redis://localhost:6379
         run: ./gradlew :backend:test --no-daemon --console=plain
+
+  kubeconform:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install kubeconform
+        run: |
+          KUBECONFORM_VERSION="v0.6.7"
+          curl -fsSL "https://github.com/yannh/kubeconform/releases/download/${KUBECONFORM_VERSION}/kubeconform-linux-amd64.tar.gz" \
+            | tar -xz -C /usr/local/bin kubeconform
+          kubeconform -v
+
+      - name: Validate Kubernetes manifests
+        run: kubeconform -strict -summary k8s/

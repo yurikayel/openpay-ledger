@@ -22,6 +22,8 @@ import com.openpay.ledger.backend.routes.configureMetricsRoutes
 import com.openpay.ledger.backend.routes.configurePaymentRoutes
 import com.openpay.ledger.backend.security.AdminAuth
 import com.openpay.ledger.backend.security.AdminAuthConfig
+import com.openpay.ledger.backend.security.HttpJwksFetcher
+import com.openpay.ledger.backend.security.JwksKeyCache
 import com.openpay.ledger.backend.security.JwtAuth
 import com.openpay.ledger.backend.webhook.KtorWebhookTransport
 import com.openpay.ledger.backend.webhook.OutboxWorker
@@ -79,8 +81,15 @@ fun Application.module(
     accountOverviewBff: AccountOverviewBff? = null,
     redisUrl: String? = System.getenv("REDIS_URL"),
     jwtClock: () -> Long = JwtAuth::defaultClock,
+    jwksCache: JwksKeyCache? = null,
 ) {
     adminAuthConfig.logStartupPolicy(logger)
+    val resolvedJwksCache = jwksCache ?: adminAuthConfig.jwt.normalizedJwksUrl?.let { url ->
+        JwksKeyCache(
+            fetcher = HttpJwksFetcher(url),
+            cacheTtlSeconds = adminAuthConfig.jwt.jwksCacheTtlSeconds,
+        )
+    }
     val ledger = LedgerRepository()
     val (bff, ownedCache) = resolveBffAndCache(
         ledger = ledger,
@@ -146,13 +155,18 @@ fun Application.module(
         configureHealthRoutes(dbHealthCheck = dbHealthCheck)
         configureMetricsRoutes(metrics = metrics)
         configureBffRoutes(bff = bff)
-        configureAccountRoutes(adminAuthConfig = adminAuthConfig, jwtClock = jwtClock)
+        configureAccountRoutes(
+            adminAuthConfig = adminAuthConfig,
+            jwtClock = jwtClock,
+            jwksCache = resolvedJwksCache,
+        )
         configurePaymentRoutes(
             payments = payments,
             refunds = refunds,
             metrics = metrics,
             adminAuthConfig = adminAuthConfig,
             jwtClock = jwtClock,
+            jwksCache = resolvedJwksCache,
         )
         configureAdminRoutes(
             ledger = ledger,
@@ -160,6 +174,7 @@ fun Application.module(
             metrics = metrics,
             adminAuthConfig = adminAuthConfig,
             jwtClock = jwtClock,
+            jwksCache = resolvedJwksCache,
         )
     }
     wireOutboxWorker(outboxWorkerConfig, outboxRepository)

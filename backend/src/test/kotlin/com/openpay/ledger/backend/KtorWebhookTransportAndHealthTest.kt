@@ -9,6 +9,7 @@ import com.openpay.ledger.backend.db.TransactionsTable
 import com.openpay.ledger.backend.model.AccountJournalDto
 import com.openpay.ledger.backend.model.HealthResponseDto
 import com.openpay.ledger.backend.model.LedgerDirection
+import com.openpay.ledger.backend.model.LivenessResponseDto
 import com.openpay.ledger.backend.model.OutboxEventStatus
 import com.openpay.ledger.backend.model.PaymentRequestDto
 import com.openpay.ledger.backend.repo.OutboxDraft
@@ -185,6 +186,38 @@ class KtorWebhookTransportAndHealthTest {
         val failBody = json.decodeFromString(HealthResponseDto.serializer(), failResponse.bodyAsText())
         assertEquals("degraded", failBody.status)
         assertEquals("down", failBody.database)
+    }
+
+    @Test
+    fun healthLiveAndReadyEndpointsMatchKubernetesProbeSemantics() = testApplication {
+        var dbUp = true
+        application {
+            module(
+                outboxWorkerConfig = OutboxWorkerConfig(enabled = false),
+                dbHealthCheck = { dbUp },
+            )
+        }
+
+        val liveUp = client.get("/health/live")
+        assertEquals(HttpStatusCode.OK, liveUp.status)
+        assertEquals("ok", json.decodeFromString(LivenessResponseDto.serializer(), liveUp.bodyAsText()).status)
+
+        val readyUp = client.get("/health/ready")
+        assertEquals(HttpStatusCode.OK, readyUp.status)
+        val readyUpBody = json.decodeFromString(HealthResponseDto.serializer(), readyUp.bodyAsText())
+        assertEquals("ok", readyUpBody.status)
+        assertEquals("up", readyUpBody.database)
+
+        dbUp = false
+        val liveWhenDbDown = client.get("/health/live")
+        assertEquals(HttpStatusCode.OK, liveWhenDbDown.status)
+        assertEquals("ok", json.decodeFromString(LivenessResponseDto.serializer(), liveWhenDbDown.bodyAsText()).status)
+
+        val readyDown = client.get("/health/ready")
+        assertEquals(HttpStatusCode.ServiceUnavailable, readyDown.status)
+        val readyDownBody = json.decodeFromString(HealthResponseDto.serializer(), readyDown.bodyAsText())
+        assertEquals("degraded", readyDownBody.status)
+        assertEquals("down", readyDownBody.database)
     }
 
     @Test

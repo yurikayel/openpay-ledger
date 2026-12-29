@@ -34,6 +34,36 @@ paths:
               schema:
                 $ref: '#/components/schemas/HealthResponseDto'
 
+  /health/live:
+    get:
+      summary: Kubernetes liveness probe (process/event-loop alive)
+      operationId: getHealthLive
+      responses:
+        '200':
+          description: Application process and Netty event loop are alive
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LivenessResponseDto'
+
+  /health/ready:
+    get:
+      summary: Kubernetes readiness probe (database-backed)
+      operationId: getHealthReady
+      responses:
+        '200':
+          description: Application and database are ready to serve traffic
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthResponseDto'
+        '503':
+          description: Database connectivity check (`SELECT 1`) failed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthResponseDto'
+
   /metrics:
     get:
       summary: Prometheus metrics scrape endpoint
@@ -695,18 +725,21 @@ components:
       name: X-Admin-Api-Key
       description: |
         Admin API key configured via `OPENPAY_ADMIN_API_KEY`. Compared in constant time using
-        SHA-256 + `MessageDigest.isEqual`. When neither `OPENPAY_ADMIN_API_KEY` nor
-        `OPENPAY_JWT_SECRET` is set, admin endpoints fail closed with `503` unless
+        SHA-256 + `MessageDigest.isEqual`. When `OPENPAY_ADMIN_API_KEY`, `OPENPAY_JWT_SECRET`,
+        and `OPENPAY_JWT_JWKS_URL` are all unset, admin endpoints fail closed with `503` unless
         `OPENPAY_ALLOW_INSECURE_ADMIN=true` is explicitly enabled for local development.
     BearerAuth:
       type: http
       scheme: bearer
       bearerFormat: JWT
       description: |
-        OAuth2/OIDC-compatible HS256 JWT Bearer token verified by `security/JwtAuth.kt` against
-        `OPENPAY_JWT_SECRET` (plus optional `OPENPAY_JWT_ISSUER` and `OPENPAY_JWT_AUDIENCE`).
-        Pins `alg: "HS256"`, validates `exp` (required), `nbf`, `iss`, and `aud` (`401`), and
-        requires `ledger:admin` in the space-delimited `scope` claim (`403`).
+        OAuth2/OIDC-compatible JWT Bearer token verified by pure-JDK `security/JwtAuth.kt` and
+        `security/JwksKeyCache.kt` supporting either HS256 (`OPENPAY_JWT_SECRET`) or RS256 via a
+        cached JWKS endpoint (`OPENPAY_JWT_JWKS_URL`, bounded TTL with single refresh on unknown
+        `kid`), plus optional `OPENPAY_JWT_ISSUER` and `OPENPAY_JWT_AUDIENCE`. Strictly pins `alg`
+        to the configured mode (blocking `"none"` and HMAC-vs-RSA confusion), validates `exp`
+        (required), `nbf`, `iss`, and `aud` (`401`), and requires `ledger:admin` in the
+        space-delimited `scope` claim (`403`).
 
   parameters:
     AccountId:
@@ -781,6 +814,14 @@ components:
         database:
           type: string
           enum: [up, down]
+
+    LivenessResponseDto:
+      type: object
+      required: [status]
+      properties:
+        status:
+          type: string
+          enum: [ok]
 
     ApiError:
       type: object
