@@ -9,13 +9,13 @@ Fictional domain demonstrating modular client-server architecture, transactional
 
 ## Live Preview
 
-Real screenshots captured against the live Ktor backend (H2 mode, ephemeral demo key cleared after login) and Angular Admin backoffice with fictional demo accounts, a real compensating refund (`PAYMENT_REFUNDED`), balanced double-entry reconciliation, outbox DLQ states, and sanitized audit actors:
+Real screenshots captured against the live Ktor backend (H2 mode, ephemeral demo key cleared after login) and Angular Admin backoffice with fictional demo accounts, a real compensating refund (`PAYMENT_REFUNDED`), balanced double-entry reconciliation, outbox DLQ states with an unclipped `Replay` action, a warm BFF Account Overview (`X-Cache: HIT`, `COMPLETE`), and sanitized audit actors:
 
-![OpenPay Admin full overview: admin session, balanced reconciliation, refunded payment lookup, outbox DLQ states, accounts, and audit log](./docs/assets/admin-overview.png)
-*Full Angular Admin overview running against the local Ktor API (`BALANCED` reconciliation across 4 checked accounts, `REFUNDED` payment lookup, `DEAD_LETTER`/`FAILED`/`PENDING`/`SENT` outbox rows, active and blocked fictional accounts, and sanitized audit trail).*
+![OpenPay Admin full overview: admin session, balanced reconciliation, refunded payment lookup, unclipped outbox DLQ table with Replay action, BFF Account Overview (X-Cache: HIT, COMPLETE), accounts, and audit log](./docs/assets/admin-overview.png)
+*Full Angular Admin overview running against the local Ktor API (`BALANCED` reconciliation across 4 checked accounts, `REFUNDED` payment lookup, `PENDING`/`FAILED`/`SENT`/`DEAD_LETTER` outbox rows with unclipped `Replay`, live **BFF Account Overview** with `X-Cache: HIT` and `COMPLETE` after an initial `MISS`, active and blocked fictional accounts, and sanitized audit trail).*
 
-![OpenPay Admin payment lookup, compensating refund state, and outbox DLQ table](./docs/assets/admin-refund-and-outbox.png)
-*Close-up of the Payment Lookup & Refund panel (`REFUNDED` status preventing double-refunds) and the Outbox & DLQ inspection table.*
+![OpenPay Admin payment lookup, compensating refund state, and outbox DLQ table with unclipped Replay button](./docs/assets/admin-refund-and-outbox.png)
+*Close-up of the Payment Lookup & Refund panel (`REFUNDED` status preventing double-refunds) and the Outbox & DLQ inspection table with compact timestamps and unclipped `Replay` button under `Action`.*
 
 ## Architecture
 
