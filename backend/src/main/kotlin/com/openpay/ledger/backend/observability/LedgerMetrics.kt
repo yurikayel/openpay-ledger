@@ -21,6 +21,17 @@ enum class RefundOutcomeMetric(val tagValue: String) {
     INVALID("invalid"),
 }
 
+enum class BffCacheOutcome(val tagValue: String) {
+    HIT("hit"),
+    MISS("miss"),
+}
+
+enum class BffSection(val tagValue: String) {
+    STATEMENT("statement"),
+    JOURNAL("journal"),
+    OUTBOX("outbox"),
+}
+
 class LedgerMetrics(
     val registry: PrometheusMeterRegistry = PrometheusMeterRegistry(PrometheusConfig.DEFAULT),
     private val outboxPendingProvider: () -> Long = { 0L },
@@ -28,6 +39,8 @@ class LedgerMetrics(
 ) {
     private var paymentCounters: Map<PaymentOutcome, Counter>? = null
     private var refundCounters: Map<RefundOutcomeMetric, Counter>? = null
+    private var bffRequestCounters: Map<Pair<BffCacheOutcome, Boolean>, Counter>? = null
+    private var bffDegradedSectionCounters: Map<BffSection, Counter>? = null
     private var creditsCounter: Counter? = null
     private var outboxReplayedCounter: Counter? = null
     private var gaugesRegistered: Boolean = false
@@ -47,6 +60,30 @@ class LedgerMetrics(
                 Counter.builder("openpay_refunds_total")
                     .description("Total refund attempts grouped by status")
                     .tag("status", outcome.tagValue)
+                    .register(registry)
+            }
+        }
+        if (bffRequestCounters == null) {
+            bffRequestCounters = buildMap {
+                for (cache in BffCacheOutcome.entries) {
+                    for (partial in listOf(false, true)) {
+                        put(
+                            cache to partial,
+                            Counter.builder("openpay_bff_requests_total")
+                                .description("Total BFF overview requests grouped by cache outcome and partial status")
+                                .tag("cache", cache.tagValue)
+                                .tag("partial", partial.toString())
+                                .register(registry),
+                        )
+                    }
+                }
+            }
+        }
+        if (bffDegradedSectionCounters == null) {
+            bffDegradedSectionCounters = BffSection.entries.associateWith { section ->
+                Counter.builder("openpay_bff_degraded_sections_total")
+                    .description("Total degraded non-critical sections in BFF overview responses")
+                    .tag("section", section.tagValue)
                     .register(registry)
             }
         }
@@ -91,6 +128,16 @@ class LedgerMetrics(
     fun recordOutboxReplay() {
         ensureRegistered()
         outboxReplayedCounter!!.increment()
+    }
+
+    fun recordBffRequest(cacheOutcome: BffCacheOutcome, partial: Boolean) {
+        ensureRegistered()
+        bffRequestCounters!!.getValue(cacheOutcome to partial).increment()
+    }
+
+    fun recordBffDegradedSection(section: BffSection) {
+        ensureRegistered()
+        bffDegradedSectionCounters!!.getValue(section).increment()
     }
 
     fun scrape(): String {

@@ -27,6 +27,7 @@ flowchart LR
     PayRepo["PaymentRepository (atomic conditional UPDATE + Idempotency-Key)"]
     LedgerRepo["LedgerRepository (append-only double-entry + reconcile)"]
     OutboxRepo["OutboxRepository (FOR UPDATE SKIP LOCKED + lease)"]
+    Bff["AccountOverviewBff (async fan-out + CircuitBreaker + ResponseCache)"]
     Worker["OutboxWorker + WebhookDispatcher + HmacSigner"]
     Metrics["LedgerMetrics (Prometheus registry)"]
   end
@@ -51,10 +52,14 @@ flowchart LR
   Admin -->|"HTTP + X-Admin-Api-Key + X-Admin-Actor"| Pipeline
   Pipeline --> Routes
   Routes --> Auth
+  Routes --> Bff
   Routes --> PayRepo
   Routes --> LedgerRepo
   Routes --> OutboxRepo
   Routes --> Metrics
+  Bff --> LedgerRepo
+  Bff --> OutboxRepo
+  Bff --> Metrics
   Prom -->|"GET /metrics"| Routes
 
   PayRepo --> Core
@@ -100,6 +105,14 @@ di/             kotlin-inject components (expect/actual engines)
   - `openpay_outbox_pending`
   - `openpay_outbox_dlq`
   - `openpay_outbox_replayed_total`
+  - `openpay_bff_requests_total{cache="hit|miss",partial="true|false"}`
+  - `openpay_bff_degraded_sections_total{section="statement|journal|outbox"}`
+
+### BFF Aggregation, Resilience & Cache Seam
+
+- **Parallel Fan-Out (`AccountOverviewBff`):** `GET /api/v1/bff/accounts/{id}/overview` first validates the critical account lookup (`404` if missing, avoiding wasted queries on unknown IDs) and then fetches recent transactions, ledger debit/credit totals, and account outbox event counts concurrently via `coroutineScope { async { ... } }` on `Dispatchers.IO`.
+- **Timeout & Circuit Breaker (`resilience/CircuitBreaker.kt`):** Each non-critical section executes under a per-section `withTimeout` (`1_500 ms` default) inside a coroutine-safe (`Mutex`) `CircuitBreaker` (`CLOSED -> OPEN -> HALF_OPEN -> CLOSED`, injected `clock` for deterministic tests). Timeouts count as downstream failures while external coroutine cancellations release in-flight `HALF_OPEN` probes without tripping the breaker. Failing or open sections degrade gracefully to `200 OK` with `partial = true` and `degradedSections` instead of cascading `500`.
+- **Pluggable Cache (`cache/ResponseCache.kt`):** The BFF depends on the async-friendly `ResponseCache` interface (`get` / `put` / `invalidate`, cache key `bff:overview:{id}:{limit}`, `5_000 ms` TTL). The **default implementation is a bounded `InMemoryTtlCache`** (per-instance LRU eviction + TTL + injected `clock`, zero external Redis required); a distributed **Redis adapter is a planned future implementation** for multi-replica deployments. Partial (`partial = true`) responses are never stored in cache and return `Cache-Control: no-store`.
 
 ### Security (`AdminAuth.kt`)
 
@@ -145,6 +158,7 @@ Formal contract: [openapi.yaml](./openapi.yaml) (verified together with `docs/pu
 | --- | --- | --- | --- |
 | `GET` | `/health` | Public | DB readiness probe (`200` / `503`) |
 | `GET` | `/metrics` | Public* | Prometheus text exposition metrics |
+| `GET` | `/api/v1/bff/accounts/{id}/overview` | Public | Parallel BFF overview (`limit` `1..50`, default `10`) with per-section timeout, circuit breaker fallback, and pluggable TTL cache (`InMemoryTtlCache` default) |
 | `GET` | `/api/v1/accounts` | Public | List accounts (incl. system contra-accounts) |
 | `GET` | `/api/v1/accounts/{id}` | Public | Account details and cached balance |
 | `GET` | `/api/v1/accounts/{id}/statement` | Public | Account transactions (newest first, bounded `limit`/`offset`, `created_at DESC, id DESC`, `404` unknown) |

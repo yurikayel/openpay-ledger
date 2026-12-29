@@ -5,6 +5,7 @@ import com.openpay.ledger.backend.db.JournalEntriesTable
 import com.openpay.ledger.backend.db.LedgerLinesTable
 import com.openpay.ledger.backend.model.AccountDiscrepancyDto
 import com.openpay.ledger.backend.model.AccountJournalDto
+import com.openpay.ledger.backend.model.AccountJournalTotalsDto
 import com.openpay.ledger.backend.model.JournalEntryDto
 import com.openpay.ledger.backend.model.JournalEntryType
 import com.openpay.ledger.backend.model.LedgerDirection
@@ -155,6 +156,12 @@ class LedgerRepository {
         val (debitTotal, creditTotal) = fetchAccountLedgerTotals(accountId)
         val entries = fetchPagedJournalEntries(accountId, limit, offset)
         AccountJournalDto(accountId.toString(), debitTotal, creditTotal, entries)
+    }
+
+    /** Returns full-account debit/credit totals across all persisted ledger lines. */
+    fun getAccountLedgerTotals(accountId: UUID): AccountJournalTotalsDto = transaction {
+        val (debitTotal, creditTotal) = fetchAccountLedgerTotals(accountId)
+        AccountJournalTotalsDto(debitTotalCents = debitTotal, creditTotalCents = creditTotal)
     }
 
     private fun fetchPagedJournalEntries(accountId: UUID, limit: Int, offset: Long): List<JournalEntryDto> {

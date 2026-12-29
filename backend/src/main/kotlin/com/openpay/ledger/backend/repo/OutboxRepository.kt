@@ -2,12 +2,14 @@ package com.openpay.ledger.backend.repo
 
 import com.openpay.ledger.backend.db.AuditEventsTable
 import com.openpay.ledger.backend.db.OutboxEventsTable
+import com.openpay.ledger.backend.db.TransactionsTable
 import com.openpay.ledger.backend.model.OutboxEventDto
 import com.openpay.ledger.backend.model.OutboxEventStatus
 import com.openpay.ledger.backend.model.OutboxEventSummaryDto
 import org.jetbrains.exposed.sql.ResultRow
 import org.jetbrains.exposed.sql.SortOrder
 import org.jetbrains.exposed.sql.and
+import org.jetbrains.exposed.sql.count
 import org.jetbrains.exposed.sql.insert
 import org.jetbrains.exposed.sql.selectAll
 import org.jetbrains.exposed.sql.transactions.TransactionManager
@@ -128,6 +130,31 @@ class OutboxRepository {
             .selectAll()
             .where { OutboxEventsTable.status inList statuses.map { it.name } }
             .count()
+    }
+
+    /**
+     * Counts outbox events correlated with payments/refunds belonging to [accountId],
+     * grouped by [OutboxEventStatus]. Uses `aggregate_type = 'payment'` and a subquery
+     * over `transactions.id` so no schema migration or payload scan is required.
+     */
+    fun countByStatusForAccount(accountId: UUID): Map<OutboxEventStatus, Long> = transaction {
+        val accountTxIds = TransactionsTable
+            .select(TransactionsTable.id)
+            .where { TransactionsTable.accountId eq accountId }
+        val countExpr = OutboxEventsTable.id.count()
+        val counts = OutboxEventStatus.entries.associateWith { 0L }.toMutableMap()
+        OutboxEventsTable
+            .select(OutboxEventsTable.status, countExpr)
+            .where {
+                (OutboxEventsTable.aggregateType eq "payment") and
+                    (OutboxEventsTable.aggregateId inSubQuery accountTxIds)
+            }
+            .groupBy(OutboxEventsTable.status)
+            .forEach { row ->
+                val status = OutboxEventStatus.valueOf(row[OutboxEventsTable.status])
+                counts[status] = row[countExpr]
+            }
+        counts
     }
 
     /**

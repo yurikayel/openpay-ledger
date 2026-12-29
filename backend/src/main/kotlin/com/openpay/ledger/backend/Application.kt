@@ -1,5 +1,6 @@
 package com.openpay.ledger.backend
 
+import com.openpay.ledger.backend.bff.AccountOverviewBff
 import com.openpay.ledger.backend.db.DatabaseFactory
 import com.openpay.ledger.backend.model.OutboxEventStatus
 import com.openpay.ledger.backend.observability.LedgerMetrics
@@ -12,6 +13,7 @@ import com.openpay.ledger.backend.repo.RefundRepository
 import com.openpay.ledger.backend.routes.checkDatabaseConnection
 import com.openpay.ledger.backend.routes.configureAccountRoutes
 import com.openpay.ledger.backend.routes.configureAdminRoutes
+import com.openpay.ledger.backend.routes.configureBffRoutes
 import com.openpay.ledger.backend.routes.configureHealthRoutes
 import com.openpay.ledger.backend.routes.configureMetricsRoutes
 import com.openpay.ledger.backend.routes.configurePaymentRoutes
@@ -69,9 +71,15 @@ fun Application.module(
     outboxRepository: OutboxRepository = OutboxRepository(),
     metrics: LedgerMetrics = defaultLedgerMetrics(outboxRepository),
     adminAuthConfig: AdminAuthConfig = AdminAuthConfig.fromEnv(),
+    accountOverviewBff: AccountOverviewBff? = null,
 ) {
     adminAuthConfig.logStartupPolicy(logger)
     val ledger = LedgerRepository()
+    val bff = accountOverviewBff ?: AccountOverviewBff.create(
+        ledger = ledger,
+        outbox = outboxRepository,
+        metrics = metrics,
+    )
     val payments = PaymentRepository(
         outbox = outboxRepository,
         ledger = ledger,
@@ -101,6 +109,7 @@ fun Application.module(
         allowHeader(AdminAuth.HEADER_ADMIN_ACTOR)
         allowHeader(RequestId.HEADER_NAME)
         exposeHeader(RequestId.HEADER_NAME)
+        exposeHeader("X-Cache")
         allowMethod(HttpMethod.Get)
         allowMethod(HttpMethod.Post)
         allowMethod(HttpMethod.Patch)
@@ -121,6 +130,7 @@ fun Application.module(
     routing {
         configureHealthRoutes(dbHealthCheck = dbHealthCheck)
         configureMetricsRoutes(metrics = metrics)
+        configureBffRoutes(bff = bff)
         configureAccountRoutes(adminAuthConfig = adminAuthConfig)
         configurePaymentRoutes(
             payments = payments,
