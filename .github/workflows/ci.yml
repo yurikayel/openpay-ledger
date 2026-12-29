@@ -65,6 +65,15 @@ jobs:
           --health-interval=5s
           --health-timeout=5s
           --health-retries=10
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd="redis-cli ping"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
     steps:
       - uses: actions/checkout@v4
 
@@ -77,9 +86,10 @@ jobs:
       - name: Gradle wrapper permissions
         run: chmod +x gradlew
 
-      - name: Run backend tests against PostgreSQL 16
+      - name: Run backend tests against PostgreSQL 16 and Redis 7
         env:
           OPENPAY_TEST_JDBC_URL: jdbc:postgresql://localhost:5432/openpay_test
           OPENPAY_TEST_JDBC_USER: openpay
           OPENPAY_TEST_JDBC_PASSWORD: openpay_test_password
+          OPENPAY_TEST_REDIS_URL: redis://localhost:6379
         run: ./gradlew :backend:test --no-daemon --console=plain

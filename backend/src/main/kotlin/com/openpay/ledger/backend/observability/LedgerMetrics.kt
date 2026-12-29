@@ -32,6 +32,16 @@ enum class BffSection(val tagValue: String) {
     OUTBOX("outbox"),
 }
 
+enum class BffCacheBackend(val tagValue: String) {
+    REDIS("redis"),
+}
+
+enum class BffCacheOp(val tagValue: String) {
+    GET("get"),
+    PUT("put"),
+    INVALIDATE("invalidate"),
+}
+
 class LedgerMetrics(
     val registry: PrometheusMeterRegistry = PrometheusMeterRegistry(PrometheusConfig.DEFAULT),
     private val outboxPendingProvider: () -> Long = { 0L },
@@ -41,6 +51,7 @@ class LedgerMetrics(
     private var refundCounters: Map<RefundOutcomeMetric, Counter>? = null
     private var bffRequestCounters: Map<Pair<BffCacheOutcome, Boolean>, Counter>? = null
     private var bffDegradedSectionCounters: Map<BffSection, Counter>? = null
+    private var bffCacheErrorCounters: Map<Pair<BffCacheBackend, BffCacheOp>, Counter>? = null
     private var creditsCounter: Counter? = null
     private var outboxReplayedCounter: Counter? = null
     private var gaugesRegistered: Boolean = false
@@ -87,6 +98,7 @@ class LedgerMetrics(
                     .register(registry)
             }
         }
+        registerBffCacheErrorCounters()
         if (creditsCounter == null) {
             creditsCounter = Counter.builder("openpay_credits_total")
                 .description("Total accepted account credit operations")
@@ -138,6 +150,29 @@ class LedgerMetrics(
     fun recordBffDegradedSection(section: BffSection) {
         ensureRegistered()
         bffDegradedSectionCounters!!.getValue(section).increment()
+    }
+
+    fun recordBffCacheError(backend: BffCacheBackend, op: BffCacheOp) {
+        ensureRegistered()
+        bffCacheErrorCounters!!.getValue(backend to op).increment()
+    }
+
+    private fun registerBffCacheErrorCounters() {
+        if (bffCacheErrorCounters != null) return
+        bffCacheErrorCounters = buildMap {
+            for (backend in BffCacheBackend.entries) {
+                for (op in BffCacheOp.entries) {
+                    put(
+                        backend to op,
+                        Counter.builder("openpay_bff_cache_errors_total")
+                            .description("Total BFF cache operation errors grouped by backend and operation")
+                            .tag("backend", backend.tagValue)
+                            .tag("op", op.tagValue)
+                            .register(registry),
+                    )
+                }
+            }
+        }
     }
 
     fun scrape(): String {

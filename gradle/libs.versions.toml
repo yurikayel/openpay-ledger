@@ -18,6 +18,8 @@ micrometer = "1.14.2"
 hikaricp = "6.2.1"
 logback = "1.5.12"
 h2 = "2.3.232"
+lettuce = "6.5.5.RELEASE"
+netty = "4.1.118.Final"
 junit = "4.13.2"
 
 minSdk = "24"
@@ -77,6 +79,8 @@ postgresql = { group = "org.postgresql", name = "postgresql", version.ref = "pos
 hikaricp = { group = "com.zaxxer", name = "HikariCP", version.ref = "hikaricp" }
 logback-classic = { group = "ch.qos.logback", name = "logback-classic", version.ref = "logback" }
 h2 = { group = "com.h2database", name = "h2", version.ref = "h2" }
+lettuce-core = { group = "io.lettuce", name = "lettuce-core", version.ref = "lettuce" }
+netty-bom = { group = "io.netty", name = "netty-bom", version.ref = "netty" }
 
 junit = { module = "junit:junit", version.ref = "junit" }
 

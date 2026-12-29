@@ -72,9 +72,9 @@ flowchart LR
 - **Transactional Outbox with `FOR UPDATE SKIP LOCKED`:** `OutboxRepository.fetchPending` and `claimPending` use PostgreSQL `FOR UPDATE SKIP LOCKED` with lease expiration (`OUTBOX_LEASE_SECONDS`) for safe multi-replica claiming, while falling back cleanly to Exposed DSL on H2 for zero-Docker local tests.
 - **Wired `WebhookDispatcher` & HMAC-SHA256:** `OutboxWorker` runs optionally in `Application.kt` when `OUTBOX_WORKER_ENABLED=true` (default `false`), delivering signed webhooks via `KtorWebhookTransport` (`X-OpenPay-Signature: sha256=<hex>`, constant-time verification via `MessageDigest.isEqual`), deterministic exponential backoff, DLQ transitions, and graceful shutdown on `ApplicationStopped`.
 - **Real Readiness Probe, Observability & Contract Sync:** `GET /health` executes `SELECT 1` and returns `503` when the database is unavailable. `GET /metrics` exposes Micrometer + Prometheus metrics (`openpay_payments_total`, `openpay_refunds_total`, `openpay_credits_total`, `openpay_outbox_pending`, `openpay_outbox_dlq`, `openpay_outbox_replayed_total`). REST contracts and error responses (`400`/`401`/`403`/`404`/`409`/`503`) are formally specified in [docs/openapi.yaml](./docs/openapi.yaml) and verified across `15` routes by `scripts/check_contracts.py` in CI.
-- **BFF Aggregation, Circuit Breaker & TTL Cache:** `GET /api/v1/bff/accounts/{id}/overview` (`bff/AccountOverviewBff.kt`) composes account balance, statement, ledger totals, and outbox counts behind a lightweight `CircuitBreaker` (`resilience/CircuitBreaker.kt`) and bounded TTL `ResponseCache` (`cache/ResponseCache.kt`), surfacing `X-Cache` (`HIT`/`MISS`/`BYPASS`) and `Cache-Control` headers with graceful partial degradation.
+- **BFF Aggregation, Circuit Breaker & Distributed Redis 7 Cache:** `GET /api/v1/bff/accounts/{id}/overview` (`bff/AccountOverviewBff.kt`) composes account balance, statement, ledger totals, and outbox counts behind a lightweight `CircuitBreaker` (`resilience/CircuitBreaker.kt`) and pluggable TTL `ResponseCache` (`cache/ResponseCache.kt`). Local zero-Docker runs default to `InMemoryTtlCache`; setting `REDIS_URL` enables fail-open `RedisResponseCache` (`cache/RedisResponseCache.kt`, Lettuce + `PSETEX`/`DEL`, `200 ms` timeout, `openpay_bff_cache_errors_total`), surfacing `X-Cache` (`HIT`/`MISS`/`BYPASS`) and `Cache-Control` headers with graceful partial degradation.
 - **Dual Admin Auth (`API_KEY_OR_JWT`) & On-Call Runbook:** Administrative routes accept either `X-Admin-Api-Key` or an HS256 `Authorization: Bearer <jwt>` requiring `scope: ledger:admin` (`security/JwtAuth.kt`, pure-JDK verification), paired with incident triage and recovery procedures in [docs/ONCALL_PLAYBOOK.md](./docs/ONCALL_PLAYBOOK.md).
-- **Flyway Versioned Migrations & Real PostgreSQL 16 CI:** `DatabaseFactory` runs Flyway (`V1__baseline.sql`, `V2__double_entry.sql`, `V3__compensating_refunds.sql`) automatically on PostgreSQL startup while keeping zero-Docker H2 `SchemaUtils.create` for local tests. The `backend-postgres` GitHub Actions job validates the full backend suite (including Flyway history and append-only trigger immutability) against a live `postgres:16` service container.
+- **Flyway Versioned Migrations & Real PostgreSQL 16 + Redis 7 CI:** `DatabaseFactory` runs Flyway (`V1__baseline.sql`, `V2__double_entry.sql`, `V3__compensating_refunds.sql`) automatically on PostgreSQL startup while keeping zero-Docker H2 `SchemaUtils.create` for local tests. The `backend-postgres` GitHub Actions job validates the full backend suite (including Flyway history, append-only trigger immutability, and live `RedisResponseCache` integration) against live `postgres:16` and `redis:7-alpine` service containers.
 
 ## KMP 3-Target Build Matrix
 
@@ -90,19 +90,19 @@ Room and `BundledSQLiteDriver` are isolated into the shared `roomMain` hierarchy
 
 | Module | Command | Tests | Notes |
 | --- | --- | --- | --- |
-| `backend/` | `./gradlew :backend:test` | **98** tests (20 suites) | 97 run on H2 + 1 Postgres-only `FlywayMigrationTest` (all 98 run in `backend-postgres` CI) |
+| `backend/` | `./gradlew :backend:test` | **103** tests (21 suites) | 101 run on H2 + 2 env-gated live integration tests (`FlywayMigrationTest` PG 16, `RedisResponseCacheTest` Redis 7 — all 103 run in `backend-postgres` CI) |
 | `shared/` | `./gradlew :shared:desktopTest` | **25** tests (4 suites) | 23 in `commonTest` (`OfflinePaymentQueueTest`, `PaymentRepositoryImplTest`, `HomeViewModelTest`) + 2 in `desktopTest` (`RoomMigrationAndPersistenceTest`) |
 | `admin/` | `cd admin && npm test` | **25** tests (10 suites) | `AdminApiKeyStore`, URL/header builders, `OutboxController`, `RefundController`, audit/error helpers |
 | Contracts | `python3 scripts/check_contracts.py` | **15** routes | Enforces parity across `Routes.kt`, `openapi.yaml`, `public-api-contract.md`, `architecture.md`, and `k6_ledger.js` |
 
-**Total:** **148** automated tests across **34** suites (**98** backend + **25** shared + **25** admin) and **15** contract-checked REST routes.
+**Total:** **153** automated tests across **35** suites (**103** backend + **25** shared + **25** admin) and **15** contract-checked REST routes.
 
 ## Stack
 
-- **Server:** Kotlin 2.1, JDK 21, Ktor 3 (Server + CIO Client), kotlinx.serialization, Exposed, HikariCP, PostgreSQL 16
+- **Server:** Kotlin 2.1, JDK 21, Ktor 3 (Server + CIO Client), kotlinx.serialization, Exposed, HikariCP, PostgreSQL 16, Redis 7 (optional via `REDIS_URL`, Lettuce)
 - **Clients:** Compose Multiplatform, kotlin-inject, Room (Android + Desktop), Ktor Client
 - **Admin:** Angular (standalone components), calls REST API
-- **Ops:** Multi-stage `backend/Dockerfile`, Docker Compose (Postgres 16 + Backend), GitHub Actions CI (`build` + `backend-postgres`)
+- **Ops:** Multi-stage `backend/Dockerfile`, Docker Compose (Postgres 16 + Redis 7 + Backend), GitHub Actions CI (`build` + `backend-postgres`)
 
 ## Prerequisites
 
@@ -113,7 +113,7 @@ Room and `BundledSQLiteDriver` are isolated into the shared `roomMain` hierarchy
 
 ## Quick start
 
-### Option A: Full stack (PostgreSQL 16 + Backend) in one command
+### Option A: Full stack (PostgreSQL 16 + Redis 7 + Backend) in one command
 
 ```bash
 docker compose up -d --build
@@ -159,7 +159,7 @@ python3 scripts/check_contracts.py
 cd admin && npm test
 ```
 
-To run backend tests against PostgreSQL 16 locally, set `OPENPAY_TEST_JDBC_URL`, `OPENPAY_TEST_JDBC_USER`, and `OPENPAY_TEST_JDBC_PASSWORD`.
+To run backend tests against PostgreSQL 16 and Redis 7 locally, set `OPENPAY_TEST_JDBC_URL`, `OPENPAY_TEST_JDBC_USER`, `OPENPAY_TEST_JDBC_PASSWORD`, and `OPENPAY_TEST_REDIS_URL` (e.g. `redis://localhost:6379`). When unset, local runs use H2 and `InMemoryTtlCache` by default.
 
 ### Clients
 
@@ -245,6 +245,7 @@ The backend installs Ktor `MicrometerMetrics` backed by `PrometheusMeterRegistry
 - `openpay_outbox_pending` — live count of `PENDING` and retryable `FAILED` outbox rows.
 - `openpay_outbox_dlq` — live count of `DEAD_LETTER` outbox rows.
 - `openpay_outbox_replayed_total` — dead-letter outbox events manually replayed via `/api/v1/admin/outbox/{id}/replay`.
+- `openpay_bff_cache_errors_total{backend="redis",op="get|put|invalidate"}` — fail-open Redis cache errors.
 
 ## How to verify in 60s
 

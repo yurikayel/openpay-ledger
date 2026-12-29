@@ -13,6 +13,7 @@ Operational runbook for **OpenPay Ledger** backend incidents. Every endpoint, me
 | Outbox DLQ replay | `POST /api/v1/admin/outbox/{id}/replay` (admin auth) | `repo/OutboxRepository.kt` (`replayDeadLetter`) |
 | Audit trail | `GET /api/v1/audit?limit=50&actor=...&action=...` (admin auth) | `repo/Repositories.kt` (`AuditRepository`) |
 | BFF account overview | `GET /api/v1/bff/accounts/{id}/overview?limit=10` | `bff/AccountOverviewBff.kt` |
+| BFF Redis cache errors | `openpay_bff_cache_errors_total{backend="redis",op="get|put|invalidate"}` / `REDIS_URL` | `cache/RedisResponseCache.kt` |
 | Structured access logs | `requestId=<id> method=<method> path=<path> status=<status> durationMs=<ms>` | `observability/RequestContext.kt` |
 
 All admin calls authenticate with either `X-Admin-Api-Key: <key>` or `Authorization: Bearer <jwt>` (HS256 with `scope` containing `ledger:admin`). Set `AUTH_HEADER` in your shell before running the commands below:
@@ -186,7 +187,7 @@ export AUTH_HEADER="X-Admin-Api-Key: ${OPENPAY_ADMIN_API_KEY}"
 - Three independent coroutine-safe breakers (`resilience/CircuitBreaker.kt`): `bff.statement`, `bff.journal`, `bff.outbox`.
 - Defaults: `failureThreshold = 3` consecutive failures/timeouts, `openDurationMs = 30_000L` (30s before `HALF_OPEN` probe), `halfOpenSuccessThreshold = 1`.
 - Per-section timeout: `DEFAULT_SECTION_TIMEOUT_MS = 1_500L`.
-- Cache seam: default `InMemoryTtlCache` (`DEFAULT_CACHE_TTL_MS = 5_000L`, key `bff:overview:{id}:{limit}`). Partial responses are **never cached** so degradations cannot poison cache reads.
+- Cache seam: default `InMemoryTtlCache` when `REDIS_URL` is blank/unset; `RedisResponseCache` (fail-open, `200ms` timeout) when `REDIS_URL` is set (`DEFAULT_CACHE_TTL_MS = 5_000L`, key `bff:overview:{id}:{limit}`). Partial responses are **never cached** so degradations cannot poison cache reads.
 
 ### Triage
 1. Isolate the degraded section(s):
@@ -206,7 +207,47 @@ export AUTH_HEADER="X-Admin-Api-Key: ${OPENPAY_ADMIN_API_KEY}"
 
 ---
 
-## 5. Auth Outage (`503` Fail-Closed) & Key / JWT Secret Rotation
+## 5. Redis Cache Degradation (`openpay_bff_cache_errors_total` Rising)
+
+### Symptoms
+- `openpay_bff_cache_errors_total{backend="redis",op="get|put|invalidate"}` increasing.
+- Logs emit concise warnings: `Redis cache <op> failed (<reason>); failing open`.
+- BFF responses still return **`200 OK`** (`X-Cache: MISS`, `partial: false`), though database read QPS increases because reads bypass Redis.
+
+### Facts in Code
+- `RedisResponseCache` (`backend/src/main/kotlin/com/openpay/ledger/backend/cache/RedisResponseCache.kt`) activates only when `REDIS_URL` is set; otherwise `InMemoryTtlCache` is used.
+- Default command and connect timeout: `DEFAULT_COMMAND_TIMEOUT_MS = 200L`; reconnect backoff: `DEFAULT_CONNECT_RETRY_BACKOFF_MS = 5_000L`; Lettuce `DisconnectedBehavior.REJECT_COMMANDS` prevents command queueing stalls.
+- Logs deliberately omit `REDIS_URL` and credentials; malformed JSON entries trigger fail-open (`get` returns `null`).
+
+### Triage
+1. Confirm the error breakdown by operation:
+   ```bash
+   curl -s http://localhost:8080/metrics | grep openpay_bff_cache_errors_total
+   ```
+2. Verify Redis health and latency (Docker Compose uses `redis:7-alpine`):
+   ```bash
+   docker exec openpay-redis redis-cli ping
+   docker exec openpay-redis redis-cli --latency -c 5
+   ```
+3. Check whether BFF reads are saturating PostgreSQL (`maximumPoolSize = 5`, Section 2) while Redis is degraded.
+4. Check `REDIS_URL` presence **without printing secret values**:
+   ```bash
+   docker exec openpay-backend sh -c 'if [ -n "$REDIS_URL" ]; then echo "REDIS_URL=SET"; else echo "REDIS_URL=UNSET"; fi'
+   ```
+
+### Mitigation & Recovery
+- If Redis is down or restarting: no backend crash occurs (fail-open keeps `/api/v1/bff/accounts/{id}/overview` at `200 OK`). Restore Redis availability and wait up to `5s` (`DEFAULT_CONNECT_RETRY_BACKOFF_MS`) for automatic reconnection.
+- If a bad writer injected corrupted JSON payloads into `bff:overview:*` keys, delete only the affected key(s) in Redis (`DEL bff:overview:<account-uuid>:<limit>`); the next BFF read repopulates the JSON envelope cleanly.
+- Emergency fallback: unset `REDIS_URL` and restart replicas to run on per-instance `InMemoryTtlCache` until Redis is stabilized (monitor DB connection pool headroom).
+
+### Verification
+- `docker exec openpay-redis redis-cli ping` returns `PONG`.
+- `openpay_bff_cache_errors_total` stops increasing.
+- Two consecutive requests to `GET /api/v1/bff/accounts/{id}/overview` return `X-Cache: MISS` then `X-Cache: HIT`.
+
+---
+
+## 6. Auth Outage (`503` Fail-Closed) & Key / JWT Secret Rotation
 
 ### Symptoms
 - All admin endpoints return `503 Service Unavailable` with `{"error":"Admin authentication is not configured"}`.

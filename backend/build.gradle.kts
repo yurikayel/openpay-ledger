@@ -10,7 +10,9 @@ application {
 
 dependencies {
     implementation(libs.ktor.server.core)
+    implementation(platform(libs.netty.bom))
     implementation(libs.ktor.server.netty)
+    implementation(libs.lettuce.core)
     implementation(libs.ktor.server.call.id)
     implementation(libs.ktor.server.call.logging)
     implementation(libs.ktor.server.content.negotiation)

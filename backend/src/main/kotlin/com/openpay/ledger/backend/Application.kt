@@ -1,6 +1,9 @@
 package com.openpay.ledger.backend
 
 import com.openpay.ledger.backend.bff.AccountOverviewBff
+import com.openpay.ledger.backend.cache.InMemoryTtlCache
+import com.openpay.ledger.backend.cache.RedisResponseCache
+import com.openpay.ledger.backend.cache.ResponseCache
 import com.openpay.ledger.backend.db.DatabaseFactory
 import com.openpay.ledger.backend.model.OutboxEventStatus
 import com.openpay.ledger.backend.observability.LedgerMetrics
@@ -30,6 +33,7 @@ import io.ktor.http.HttpStatusCode
 import io.ktor.serialization.kotlinx.json.json
 import io.ktor.server.application.Application
 import io.ktor.server.application.ApplicationStopped
+import io.ktor.server.application.ApplicationStopping
 import io.ktor.server.application.install
 import io.ktor.server.engine.embeddedServer
 import io.ktor.server.metrics.micrometer.MicrometerMetrics
@@ -73,15 +77,23 @@ fun Application.module(
     metrics: LedgerMetrics = defaultLedgerMetrics(outboxRepository),
     adminAuthConfig: AdminAuthConfig = AdminAuthConfig.fromEnv(),
     accountOverviewBff: AccountOverviewBff? = null,
+    redisUrl: String? = System.getenv("REDIS_URL"),
     jwtClock: () -> Long = JwtAuth::defaultClock,
 ) {
     adminAuthConfig.logStartupPolicy(logger)
     val ledger = LedgerRepository()
-    val bff = accountOverviewBff ?: AccountOverviewBff.create(
+    val (bff, ownedCache) = resolveBffAndCache(
         ledger = ledger,
         outbox = outboxRepository,
         metrics = metrics,
+        providedBff = accountOverviewBff,
+        redisUrl = redisUrl,
     )
+    if (ownedCache != null) {
+        monitor.subscribe(ApplicationStopping) {
+            ownedCache.close()
+        }
+    }
     val payments = PaymentRepository(
         outbox = outboxRepository,
         ledger = ledger,
@@ -173,6 +185,33 @@ private fun Application.configureRequestCorrelationAndLogging() {
             )
         }
     }
+}
+
+private fun resolveBffAndCache(
+    ledger: LedgerRepository,
+    outbox: OutboxRepository,
+    metrics: LedgerMetrics,
+    providedBff: AccountOverviewBff?,
+    redisUrl: String?,
+): Pair<AccountOverviewBff, AutoCloseable?> {
+    if (providedBff != null) return providedBff to null
+    val cache: ResponseCache = resolveResponseCache(redisUrl = redisUrl, metrics = metrics)
+    val bff = AccountOverviewBff.create(
+        ledger = ledger,
+        outbox = outbox,
+        cache = cache,
+        metrics = metrics,
+    )
+    return bff to (cache as? AutoCloseable)
+}
+
+private fun resolveResponseCache(redisUrl: String?, metrics: LedgerMetrics): ResponseCache {
+    if (redisUrl.isNullOrBlank()) {
+        logger.info("BFF response cache: InMemoryTtlCache (REDIS_URL unset)")
+        return InMemoryTtlCache()
+    }
+    logger.info("BFF response cache: RedisResponseCache (timeout={}ms)", RedisResponseCache.DEFAULT_COMMAND_TIMEOUT_MS)
+    return RedisResponseCache.fromUrl(redisUrl = redisUrl, metrics = metrics)
 }
 
 private fun defaultLedgerMetrics(outbox: OutboxRepository): LedgerMetrics = LedgerMetrics(
