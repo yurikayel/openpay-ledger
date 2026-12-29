@@ -1,26 +1,35 @@
 import { Injectable } from '@angular/core';
 import { HttpClient, HttpHeaders } from '@angular/common/http';
-import { Observable } from 'rxjs';
+import { Observable, map } from 'rxjs';
 import { environment } from '../environments/environment';
 import {
   AdminApiKeyStore,
+  DEFAULT_BFF_OVERVIEW_LIMIT,
   DEFAULT_OUTBOX_LIMIT,
   buildAccountStatusUrl,
   buildAccountsUrl,
   buildAdminHeaders,
   buildAuditUrl,
+  buildBffOverviewUrl,
   buildOutboxListUrl,
   buildOutboxReplayUrl,
   buildPaymentLookupUrl,
   buildPaymentRefundUrl,
   buildReconcileUrl,
   buildRefundHeaders,
+  parseCacheStatusHeader,
 } from './admin-client';
 import type {
   Account,
   AccountDiscrepancy,
+  AccountJournalTotals,
+  AccountOutboxSummary,
+  AccountOverview,
   AuditEvent,
   AuditQueryOptions,
+  BffCacheStatus,
+  BffDegradedSection,
+  BffOverviewResponse,
   OutboxEvent,
   OutboxEventList,
   OutboxEventStatus,
@@ -30,13 +39,20 @@ import type {
   ReconciliationReport,
   RefundRequest,
   RefundResult,
+  TransactionSummary,
 } from './models';
 
 export type {
   Account,
   AccountDiscrepancy,
+  AccountJournalTotals,
+  AccountOutboxSummary,
+  AccountOverview,
   AuditEvent,
   AuditQueryOptions,
+  BffCacheStatus,
+  BffDegradedSection,
+  BffOverviewResponse,
   OutboxEvent,
   OutboxEventList,
   OutboxEventStatus,
@@ -46,6 +62,7 @@ export type {
   ReconciliationReport,
   RefundRequest,
   RefundResult,
+  TransactionSummary,
 };
 
 @Injectable({ providedIn: 'root' })
@@ -73,6 +90,22 @@ export class ApiService {
 
   listAccounts(): Observable<Account[]> {
     return this.http.get<Account[]>(buildAccountsUrl(this.base));
+  }
+
+  getAccountOverview(
+    accountId: string,
+    limit: number = DEFAULT_BFF_OVERVIEW_LIMIT,
+  ): Observable<BffOverviewResponse> {
+    return this.http
+      .get<AccountOverview>(buildBffOverviewUrl(this.base, accountId, limit), {
+        observe: 'response',
+      })
+      .pipe(
+        map((response) => ({
+          overview: response.body as AccountOverview,
+          cacheStatus: parseCacheStatusHeader(response.headers.get('X-Cache')),
+        })),
+      );
   }
 
   setBlocked(id: string, blocked: boolean): Observable<void> {
