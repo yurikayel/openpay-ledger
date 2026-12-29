@@ -79,7 +79,7 @@ Room and `BundledSQLiteDriver` are isolated into the shared `roomMain` hierarchy
 | Module | Command | Tests | Notes |
 | --- | --- | --- | --- |
 | `backend/` | `./gradlew :backend:test` | **79** tests (18 suites) | 78 run on H2 + 1 Postgres-only `FlywayMigrationTest` (all 79 run in `backend-postgres` CI) |
-| `shared/` | `./gradlew :shared:desktopTest` | **14** tests (3 suites) | 12 in `commonTest` (`OfflinePaymentQueueTest`, `PaymentRepositoryImplTest`) + 2 in `desktopTest` (`RoomMigrationAndPersistenceTest`) |
+| `shared/` | `./gradlew :shared:desktopTest` | **25** tests (4 suites) | 23 in `commonTest` (`OfflinePaymentQueueTest`, `PaymentRepositoryImplTest`, `HomeViewModelTest`) + 2 in `desktopTest` (`RoomMigrationAndPersistenceTest`) |
 | `admin/` | `cd admin && npm test` | **25** tests (10 suites) | `AdminApiKeyStore`, URL/header builders, `OutboxController`, `RefundController`, audit/error helpers |
 | Contracts | `python3 scripts/check_contracts.py` | **14** routes | Enforces parity across `Routes.kt`, `openapi.yaml`, `public-api-contract.md`, `architecture.md`, and `k6_ledger.js` |
 
@@ -196,7 +196,7 @@ See [SECURITY.md](./SECURITY.md) for the full security policy and vulnerability 
 - **Transactional Outbox vs. dual-write:** `PaymentRepository.pay` commits balance update, transaction row, double-entry journal, and `outbox_events` row (`payment.completed`) atomically. Dual-writing directly to webhooks inside the HTTP handler risks phantom events on rollback or lost events on timeouts.
 - **`Idempotency-Key` semantics:** Resolved from the non-blank `Idempotency-Key` header (falling back to body `idempotencyKey`). Replays must match `(accountId, amountCents, type)` or return `409 Conflict`. Concurrent `23505` races roll back cleanly and re-read the winning transaction.
 - **HMAC-SHA256 webhooks & Dead-Letter Queue (DLQ):** `HmacSigner` signs webhook payloads as `sha256=<hex>` and verifies with constant-time `MessageDigest.isEqual`. `WebhookDispatcher` claims rows via `claimPending` (`FOR UPDATE SKIP LOCKED` on PostgreSQL + lease window), applies deterministic exponential backoff via `RetryPolicy` (`min(maxDelayMs, baseDelayMs * 2^(attempt - 1))`), and transitions exhausted rows to `DEAD_LETTER`.
-- **Offline-first KMP store-and-forward queue:** `OfflinePaymentQueue` in `shared/src/commonMain` is wired into `PaymentRepositoryImpl`, using pure Kotlin (`kotlinx.serialization` + `kotlinx.datetime`) across Android, Desktop, and Wasm with FIFO ordering, `idempotencyKey` deduplication, exponential backoff, DLQ, and `exportJson()`/`importJson()` snapshots persisted to Room (`offline_queue_snapshots`, `MIGRATION_1_2`) on Android/Desktop and `MemoryLocalStore` on Wasm.
+- **Offline-first KMP store-and-forward queue:** `OfflinePaymentQueue` in `shared/src/commonMain` is wired into `PaymentRepositoryImpl` and `HomeViewModel`, using pure Kotlin (`kotlinx.serialization` + `kotlinx.datetime`) across Android, Desktop, and Wasm with FIFO ordering, `idempotencyKey` deduplication, exponential backoff, DLQ with manual recovery actions (`Retry DLQ` / `Clear DLQ`, plus per-key discard), and `exportJson()`/`importJson()` snapshots persisted to Room (`offline_queue_snapshots`, `MIGRATION_1_2`) on Android/Desktop and `MemoryLocalStore` on Wasm.
 - **API contract tracking:** Formal REST spec in [docs/openapi.yaml](./docs/openapi.yaml) plus cross-layer contract notes in [docs/public-api-contract.md](./docs/public-api-contract.md), verified across `14` routes by `scripts/check_contracts.py`.
 
 ### Load testing with `k6`
