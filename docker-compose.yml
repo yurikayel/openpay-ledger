@@ -16,6 +16,17 @@ services:
       timeout: 5s
       retries: 5
 
+  redis:
+    image: redis:7-alpine
+    container_name: openpay-redis
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
   backend:
     build:
       context: .
@@ -24,10 +35,13 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      redis:
+        condition: service_healthy
     environment:
       DATABASE_URL: jdbc:postgresql://postgres:5432/openpay
       DATABASE_USER: openpay
       DATABASE_PASSWORD: openpay
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379}
       OUTBOX_WORKER_ENABLED: ${OUTBOX_WORKER_ENABLED:-false}
       WEBHOOK_TARGET_URL: ${WEBHOOK_TARGET_URL:-}
       WEBHOOK_SIGNING_SECRET: ${WEBHOOK_SIGNING_SECRET:-}
