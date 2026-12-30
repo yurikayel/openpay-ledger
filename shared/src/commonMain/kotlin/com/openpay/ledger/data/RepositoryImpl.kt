@@ -17,6 +17,7 @@ import com.openpay.ledger.domain.repository.PaymentQueuedException
 import com.openpay.ledger.domain.repository.PaymentRepository
 import com.openpay.ledger.domain.repository.StatementRepository
 import io.ktor.client.plugins.ResponseException
+import io.ktor.http.HttpStatusCode
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -235,8 +236,11 @@ class PaymentRepositoryImpl @Inject constructor(
 
 internal fun isTransientPaymentError(error: Throwable): Boolean = when (error) {
     is CancellationException -> false
-    is HttpStatusException -> error.statusCode in 500..599
-    is ResponseException -> error.response.status.value in 500..599
+    is HttpStatusException -> isTransientHttpStatus(error.statusCode)
+    is ResponseException -> isTransientHttpStatus(error.response.status.value)
     is IllegalArgumentException -> false
     else -> true
 }
+
+private fun isTransientHttpStatus(statusCode: Int): Boolean =
+    statusCode == HttpStatusCode.TooManyRequests.value || statusCode in 500..599

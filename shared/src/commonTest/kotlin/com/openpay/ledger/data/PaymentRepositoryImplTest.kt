@@ -25,6 +25,7 @@ import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.content.TextContent
+import io.ktor.http.headers
 import io.ktor.http.headersOf
 import io.ktor.serialization.kotlinx.json.json
 import kotlinx.coroutines.flow.Flow
@@ -99,6 +100,17 @@ class PaymentRepositoryImplTest {
 
     private fun acceptedBody(txId: String = "tx-1", newBalanceCents: Long = 9_000L): String =
         json.encodeToString(PaymentResult.serializer(), PaymentResult(txId, newBalanceCents))
+
+    private fun MockRequestHandleScope.respondRateLimited(
+        retryAfter: String? = null,
+    ): HttpResponseData = respond(
+        content = """{"error":"Rate limit exceeded"}""",
+        status = HttpStatusCode.TooManyRequests,
+        headers = headers {
+            append(HttpHeaders.ContentType, ContentType.Application.Json.toString())
+            if (retryAfter != null) append(HttpHeaders.RetryAfter, retryAfter)
+        },
+    )
 
     @Test
     fun transient503EnqueuesThenFlushPreservesExactIdempotencyKey() = runTest {
@@ -389,5 +401,102 @@ class PaymentRepositoryImplTest {
         assertEquals(OfflineQueueState(pendingCount = 1, deadLetterCount = 0), repo2.observeQueueState().first())
         assertEquals(1, repo2.flushPending().sentCount)
         assertEquals(listOf<String?>("idem-pending-keep"), replayedKeys)
+    }
+
+    @Test
+    fun transient429WithRetryAfterEnqueuesAndReplaysPreservingIdempotencyKey() = runTest {
+        val seenHeaders = mutableListOf<String?>()
+        val seenBodyKeys = mutableListOf<String>()
+        var failNext = true
+        val api = buildApi { req ->
+            seenHeaders.add(req.headers["Idempotency-Key"])
+            val body = (req.body as TextContent).text
+            seenBodyKeys.add(json.decodeFromString(PaymentRequest.serializer(), body).idempotencyKey)
+            if (failNext) respondRateLimited(retryAfter = "3") else respondJson(HttpStatusCode.OK, acceptedBody())
+        }
+        val local = FakeLocalStore()
+        val queue = OfflinePaymentQueue()
+        val repo = PaymentRepositoryImpl(api, RecordingAccountRepository(), RecordingStatementRepository(), local, queue)
+
+        val ex = assertFailsWith<PaymentQueuedException> { repo.sendPayment(sampleRequest("idem-429-ra")) }
+        val cause = ex.cause as HttpStatusException
+        assertEquals(429, cause.statusCode)
+        assertEquals(3L, cause.retryAfterSeconds)
+        assertTrue(cause.message.contains("retry after 3s"))
+        assertEquals("idem-429-ra", ex.idempotencyKey)
+        assertEquals(OfflineQueueState(pendingCount = 1, deadLetterCount = 0), repo.observeQueueState().first())
+        assertNotNull(local.snapshot)
+
+        failNext = false
+        val summary = repo.flushPending()
+        assertEquals(1, summary.sentCount)
+        assertEquals(listOf<String?>("idem-429-ra", "idem-429-ra"), seenHeaders)
+        assertEquals(listOf("idem-429-ra", "idem-429-ra"), seenBodyKeys)
+        assertEquals(OfflineQueueState(pendingCount = 0, deadLetterCount = 0), repo.observeQueueState().first())
+    }
+
+    @Test
+    fun transient429WithoutOrMalformedRetryAfterEnqueuesWithoutCrashing() = runTest {
+        val headerValues = listOf<String?>(null, "", "0", "-2", "not-a-number", "Wed, 21 Oct 2015 07:28:00 GMT")
+        var idx = 0
+        val api = buildApi { respondRateLimited(retryAfter = headerValues[idx++]) }
+        val local = FakeLocalStore()
+        val queue = OfflinePaymentQueue()
+        val repo = PaymentRepositoryImpl(api, RecordingAccountRepository(), RecordingStatementRepository(), local, queue)
+
+        headerValues.indices.forEach { i ->
+            val key = "idem-429-edge-$i"
+            val ex = assertFailsWith<PaymentQueuedException> { repo.sendPayment(sampleRequest(key)) }
+            val cause = ex.cause as HttpStatusException
+            assertEquals(429, cause.statusCode)
+            assertNull(cause.retryAfterSeconds)
+            assertEquals(key, ex.idempotencyKey)
+        }
+        assertEquals(headerValues.size, queue.pendingCount())
+        assertEquals(headerValues.mapIndexed { i, _ -> "idem-429-edge-$i" }, queue.allItems().map { it.request.idempotencyKey })
+        assertTrue(queue.deadLetterItems().isEmpty())
+    }
+
+    @Test
+    fun transient429DuringReplayRetriesInsteadOfDeadLettering() = runTest {
+        val api = buildApi { respondRateLimited(retryAfter = "2") }
+        val local = FakeLocalStore()
+        val policy = OfflineRetryPolicy(baseDelayMs = 1_000L, maxDelayMs = 8_000L, maxAttempts = 3)
+        val queue = OfflinePaymentQueue(retryPolicy = policy)
+        val repo = PaymentRepositoryImpl(api, RecordingAccountRepository(), RecordingStatementRepository(), local, queue)
+
+        assertFailsWith<PaymentQueuedException> { repo.sendPayment(sampleRequest("idem-429-replay")) }
+        val t0 = queue.allItems().single().enqueuedAtEpochMs
+        val summary = repo.flushPending(nowEpochMs = t0)
+        assertEquals(1, summary.retriedCount)
+        assertEquals(0, summary.deadLetterCount)
+        val item = queue.allItems().single()
+        assertEquals(QueuedPaymentStatus.PENDING, item.status)
+        assertEquals("idem-429-replay", item.request.idempotencyKey)
+        assertTrue(item.lastError?.contains("429") == true)
+    }
+
+    @Test
+    fun permanent4xxClientErrorsAreNotEnqueued() = runTest {
+        val statuses = listOf(
+            HttpStatusCode.BadRequest,
+            HttpStatusCode.Unauthorized,
+            HttpStatusCode.Forbidden,
+            HttpStatusCode.Conflict,
+            HttpStatusCode.UnprocessableEntity,
+        )
+        for (status in statuses) {
+            val api = buildApi { respondJson(status, """{"error":"${status.description}"}""") }
+            val local = FakeLocalStore()
+            val queue = OfflinePaymentQueue()
+            val repo = PaymentRepositoryImpl(api, RecordingAccountRepository(), RecordingStatementRepository(), local, queue)
+
+            val ex = assertFailsWith<HttpStatusException> { repo.sendPayment(sampleRequest("idem-${status.value}")) }
+            assertEquals(status.value, ex.statusCode)
+            assertEquals(0, queue.pendingCount())
+            assertTrue(queue.deadLetterItems().isEmpty())
+            assertNull(local.snapshot)
+            assertEquals(OfflineQueueState(pendingCount = 0, deadLetterCount = 0), repo.observeQueueState().first())
+        }
     }
 }
