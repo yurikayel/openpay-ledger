@@ -12,13 +12,28 @@ import io.ktor.client.request.post
 import io.ktor.client.request.setBody
 import io.ktor.client.statement.bodyAsText
 import io.ktor.http.ContentType
+import io.ktor.http.HttpHeaders
 import io.ktor.http.contentType
 import me.tatarka.inject.annotations.Inject
 
 class HttpStatusException(
     val statusCode: Int,
     override val message: String,
+    val retryAfterSeconds: Long? = null,
 ) : Exception(message)
+
+internal fun parseRetryAfterSeconds(raw: String?): Long? =
+    raw?.trim()?.toLongOrNull()?.takeIf { it > 0L }
+
+private fun buildHttpErrorMessage(
+    statusCode: Int,
+    detail: String,
+    retryAfterSeconds: Long?,
+): String {
+    val retryHint = if (retryAfterSeconds != null) " (retry after ${retryAfterSeconds}s)" else ""
+    val detailSuffix = if (detail.isNotEmpty()) ": $detail" else ""
+    return "HTTP $statusCode$retryHint$detailSuffix"
+}
 
 class OpenPayApi @Inject constructor(
     private val client: HttpClient,
@@ -40,10 +55,11 @@ class OpenPayApi @Inject constructor(
         }
         if (response.status.value !in 200..299) {
             val detail = runCatching { response.bodyAsText() }.getOrNull().orEmpty().trim()
-            val suffix = if (detail.isNotEmpty()) ": $detail" else ""
+            val retryAfterSeconds = parseRetryAfterSeconds(response.headers[HttpHeaders.RetryAfter])
             throw HttpStatusException(
                 statusCode = response.status.value,
-                message = "HTTP ${response.status.value}$suffix",
+                message = buildHttpErrorMessage(response.status.value, detail, retryAfterSeconds),
+                retryAfterSeconds = retryAfterSeconds,
             )
         }
         return response.body()
