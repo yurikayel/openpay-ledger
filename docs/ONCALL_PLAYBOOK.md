@@ -14,6 +14,7 @@ Operational runbook for **OpenPay Ledger** backend incidents. Every endpoint, me
 | Audit trail | `GET /api/v1/audit?limit=50&actor=...&action=...` (admin auth) | `repo/Repositories.kt` (`AuditRepository`) |
 | BFF account overview | `GET /api/v1/bff/accounts/{id}/overview?limit=10` | `bff/AccountOverviewBff.kt` |
 | BFF Redis cache errors | `openpay_bff_cache_errors_total{backend="redis",op="get|put|invalidate"}` / `REDIS_URL` | `cache/RedisResponseCache.kt` |
+| API rate limit rejections | `openpay_rate_limit_rejected_total` / `OPENPAY_RATE_LIMIT_RPS`, `OPENPAY_RATE_LIMIT_BURST` | `security/RateLimiter.kt` |
 | Structured access logs | `requestId=<id> method=<method> path=<path> status=<status> durationMs=<ms>` | `observability/RequestContext.kt` |
 
 All admin calls authenticate with either `X-Admin-Api-Key: <key>` or `Authorization: Bearer <jwt>` (HS256 with `scope` containing `ledger:admin`). Set `AUTH_HEADER` in your shell before running the commands below:
@@ -296,3 +297,25 @@ Because `AdminAuthConfig` supports **both** `OPENPAY_ADMIN_API_KEY` and `OPENPAY
 ### Verification
 - `GET /api/v1/admin/reconcile` returns `401` with no credentials, `403` with invalid API key or insufficient JWT scope, and `200` with valid credentials.
 - `GET /api/v1/audit?limit=10` shows `admin:api-key:<actor>` or `admin:jwt:<sanitized-sub>` (never raw tokens or API keys).
+
+---
+
+## 7. API Rate Limit Spikes (`429 Too Many Requests`)
+
+### Symptoms
+- Clients calling `/api/v1/*` receive `429 Too Many Requests` with `{"error":"Rate limit exceeded"}`, `Retry-After`, `X-RateLimit-Limit`, and `X-RateLimit-Remaining: 0`.
+- `openpay_rate_limit_rejected_total` counter increasing.
+- `/health/live`, `/health/ready`, and `/metrics` remain `200 OK` (always exempt).
+
+### Triage
+1. Check rejection rate:
+   ```bash
+   curl -s http://localhost:8080/metrics | grep openpay_rate_limit_rejected_total
+   ```
+2. Inspect structured access logs for `status=429` bursts and correlate by `requestId` / path.
+3. Verify current limits (`OPENPAY_RATE_LIMIT_RPS`, default `100`; `OPENPAY_RATE_LIMIT_BURST`, default `200`). Note that keying uses direct peer IP (`call.request.local.remoteAddress`), so a single reverse proxy/NAT without per-tenant gateway limits can aggregate multiple callers into one bucket.
+
+### Mitigation & Recovery
+- Raise `OPENPAY_RATE_LIMIT_RPS` / `OPENPAY_RATE_LIMIT_BURST` (or temporarily set either to `0` to disable during an emergency) and restart replicas.
+- For multi-replica deployments behind a proxy/LB, enforce global per-tenant/IP rate limits at the ingress or API gateway layer.
+- Confirm `openpay_rate_limit_rejected_total` stabilizes and callers receive `X-RateLimit-Remaining > 0`.

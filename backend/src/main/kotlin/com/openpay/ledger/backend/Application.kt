@@ -25,6 +25,10 @@ import com.openpay.ledger.backend.security.AdminAuthConfig
 import com.openpay.ledger.backend.security.HttpJwksFetcher
 import com.openpay.ledger.backend.security.JwksKeyCache
 import com.openpay.ledger.backend.security.JwtAuth
+import com.openpay.ledger.backend.security.RateLimitConfig
+import com.openpay.ledger.backend.security.RateLimitHttp
+import com.openpay.ledger.backend.security.RateLimitHttp.installRateLimiter
+import com.openpay.ledger.backend.security.TokenBucketRateLimiter
 import com.openpay.ledger.backend.webhook.KtorWebhookTransport
 import com.openpay.ledger.backend.webhook.OutboxWorker
 import com.openpay.ledger.backend.webhook.OutboxWorkerConfig
@@ -67,8 +71,13 @@ fun main() {
     DatabaseFactory.init()
     val workerConfig = OutboxWorkerConfig.fromEnv()
     val adminAuthConfig = AdminAuthConfig.fromEnv()
+    val rateLimitConfig = RateLimitConfig.fromEnv()
     embeddedServer(Netty, port = 8080, host = "0.0.0.0") {
-        module(outboxWorkerConfig = workerConfig, adminAuthConfig = adminAuthConfig)
+        module(
+            outboxWorkerConfig = workerConfig,
+            adminAuthConfig = adminAuthConfig,
+            rateLimiter = TokenBucketRateLimiter(config = rateLimitConfig),
+        )
     }.start(wait = true)
 }
 
@@ -82,8 +91,10 @@ fun Application.module(
     redisUrl: String? = System.getenv("REDIS_URL"),
     jwtClock: () -> Long = JwtAuth::defaultClock,
     jwksCache: JwksKeyCache? = null,
+    rateLimiter: TokenBucketRateLimiter = TokenBucketRateLimiter(config = RateLimitConfig.fromEnv()),
 ) {
     adminAuthConfig.logStartupPolicy(logger)
+    rateLimiter.config.logStartupPolicy(logger)
     val resolvedJwksCache = jwksCache ?: adminAuthConfig.jwt.normalizedJwksUrl?.let { url ->
         JwksKeyCache(
             fetcher = HttpJwksFetcher(url),
@@ -134,6 +145,9 @@ fun Application.module(
         allowHeader(RequestId.HEADER_NAME)
         exposeHeader(RequestId.HEADER_NAME)
         exposeHeader("X-Cache")
+        exposeHeader(RateLimitHttp.HEADER_LIMIT)
+        exposeHeader(RateLimitHttp.HEADER_REMAINING)
+        exposeHeader(RateLimitHttp.HEADER_RETRY_AFTER)
         allowMethod(HttpMethod.Get)
         allowMethod(HttpMethod.Post)
         allowMethod(HttpMethod.Patch)
@@ -151,6 +165,7 @@ fun Application.module(
             call.respond(HttpStatusCode.InternalServerError, ApiError("Internal server error"))
         }
     }
+    installRateLimiter(limiter = rateLimiter, metrics = metrics)
     routing {
         configureHealthRoutes(dbHealthCheck = dbHealthCheck)
         configureMetricsRoutes(metrics = metrics)

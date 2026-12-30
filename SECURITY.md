@@ -46,6 +46,12 @@ Security fixes apply to the default branch (`master`) of this repository. This p
 - Missing, duplicated, oversized, or malformed values (including CRLF/control characters) are silently replaced with a server-generated UUID before entering MDC, structured access logs, response headers, or `payment.completed` outbox payloads.
 - Structured access logs record only `requestId`, `method`, `path` (control characters sanitized, no query string), `status`, and `durationMs`. Authentication headers (`X-Admin-Api-Key`, `Authorization`) and request/response bodies are never logged.
 
+### Per-Client Token-Bucket Rate Limiting
+- All `/api/v1/*` routes are protected by an in-memory, thread-safe token-bucket rate limiter (`security/RateLimiter.kt`), strictly excluding `/health/live`, `/health/ready`, and `/metrics` so probes and scraping never throttle.
+- Configured via `OPENPAY_RATE_LIMIT_RPS` (default `100`) and `OPENPAY_RATE_LIMIT_BURST` (default `200`); setting either to `<= 0` disables rate limiting.
+- Buckets are keyed by the sanitized direct peer address (`call.request.local.remoteAddress`, bounded to 64 chars, fallback `"unknown"` — spoofable forwarding headers are not trusted) inside a bounded map (`DEFAULT_MAX_BUCKETS = 10_000`) with stale pruning and LRU eviction to prevent unbounded memory growth.
+- Allowed responses include `X-RateLimit-Limit` and `X-RateLimit-Remaining`. Exhausted clients receive `429 Too Many Requests` (`{"error":"Rate limit exceeded"}`) with `Retry-After`, `X-RateLimit-Limit`, and `X-RateLimit-Remaining: 0`, and increment `openpay_rate_limit_rejected_total`.
+
 ### LGPD & Data Protection (PII Handling)
 
 This repository uses fictional seed data only and is designed to support **LGPD** (Brazil's Law No. 13.709/2018) data-protection principles in production deployments:

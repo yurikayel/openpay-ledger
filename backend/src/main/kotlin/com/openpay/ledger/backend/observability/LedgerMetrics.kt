@@ -54,6 +54,7 @@ class LedgerMetrics(
     private var bffCacheErrorCounters: Map<Pair<BffCacheBackend, BffCacheOp>, Counter>? = null
     private var creditsCounter: Counter? = null
     private var outboxReplayedCounter: Counter? = null
+    private var rateLimitRejectedCounter: Counter? = null
     private var gaugesRegistered: Boolean = false
 
     @Synchronized
@@ -99,6 +100,7 @@ class LedgerMetrics(
             }
         }
         registerBffCacheErrorCounters()
+        registerRateLimitCounter()
         if (creditsCounter == null) {
             creditsCounter = Counter.builder("openpay_credits_total")
                 .description("Total accepted account credit operations")
@@ -155,6 +157,18 @@ class LedgerMetrics(
     fun recordBffCacheError(backend: BffCacheBackend, op: BffCacheOp) {
         ensureRegistered()
         bffCacheErrorCounters!!.getValue(backend to op).increment()
+    }
+
+    fun recordRateLimitRejected() {
+        ensureRegistered()
+        rateLimitRejectedCounter!!.increment()
+    }
+
+    private fun registerRateLimitCounter() {
+        if (rateLimitRejectedCounter != null) return
+        rateLimitRejectedCounter = Counter.builder("openpay_rate_limit_rejected_total")
+            .description("Total API requests rejected by rate limiting (HTTP 429)")
+            .register(registry)
     }
 
     private fun registerBffCacheErrorCounters() {
