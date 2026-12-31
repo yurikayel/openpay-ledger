@@ -278,7 +278,8 @@ fun Route.configureAdminRoutes(
             defaultLimit = OutboxRepository.DEFAULT_LIST_LIMIT,
             maxLimit = OutboxRepository.MAX_LIST_LIMIT,
         )
-        val events = outbox.listSummaries(status = statusFilter, limit = limit)
+        val offset = parseOffsetParam(call.request.queryParameters.getAll("offset"))
+        val events = outbox.listSummaries(status = statusFilter, limit = limit, offset = offset)
         call.respond(
             HttpStatusCode.OK,
             OutboxEventListDto(events = events, statusFilter = statusFilter, limit = limit),

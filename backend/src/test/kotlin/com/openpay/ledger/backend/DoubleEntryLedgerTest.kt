@@ -15,8 +15,12 @@ import com.openpay.ledger.backend.repo.LedgerLineSpec
 import com.openpay.ledger.backend.repo.LedgerRepository
 import com.openpay.ledger.backend.repo.OutboxRepository
 import com.openpay.ledger.backend.repo.PaymentRepository
+import com.openpay.ledger.backend.repo.RefundOutcome
+import com.openpay.ledger.backend.repo.RefundRepository
 import com.openpay.ledger.backend.repo.SystemAccounts
 import com.openpay.ledger.backend.repo.UnbalancedJournalException
+import org.jetbrains.exposed.sql.SqlExpressionBuilder.eq
+import org.jetbrains.exposed.sql.deleteWhere
 import org.jetbrains.exposed.sql.insert
 import org.jetbrains.exposed.sql.selectAll
 import org.jetbrains.exposed.sql.transactions.transaction
@@ -188,5 +192,120 @@ class DoubleEntryLedgerTest {
         assertEquals(7_200L, debitTotal) // 8 * 500 + 8 * 400
         assertEquals(16L, transaction { JournalEntriesTable.selectAll().count() })
         assertEquals(32L, transaction { LedgerLinesTable.selectAll().count() })
+    }
+
+    @Test
+    fun mixedWorkloadPreservesZeroSumAccountingInvariantUnderConcurrentDuplicates() {
+        transaction { AccountsTable.deleteWhere { AccountsTable.id eq accountId } }
+        val refunds = RefundRepository(outbox = outbox, ledger = ledger)
+        val acctA = insertCustomerAccount("Customer A")
+        val acctB = insertCustomerAccount("Customer B")
+
+        payments.credit(acctA, 10_000L, "mix-seed-cr-a", "Seed A")
+        payments.credit(acctB, 10_000L, "mix-seed-cr-b", "Seed B")
+        val payA1 = payments.pay(PaymentRequestDto(acctA.toString(), 2_000L, "Shop A1", "mix-seed-pay-a1"), null)
+        payments.pay(PaymentRequestDto(acctA.toString(), 1_500L, "Shop A2", "mix-seed-pay-a2"), null)
+        payments.pay(PaymentRequestDto(acctB.toString(), 1_000L, "Shop B1", "mix-seed-pay-b1"), null)
+
+        val payA1Id = UUID.fromString(payA1.transactionId)
+        val tasks = buildMixedWorkloadTasks(refunds, acctA, acctB, payA1Id)
+        val results = runConcurrentTasks(tasks)
+        assertTrue(results.all { it.isSuccess }, "Unexpected failures: ${results.mapNotNull { it.exceptionOrNull() }}")
+
+        val refundResults = results.mapNotNull { it.getOrNull() as? RefundOutcome }
+        assertEquals(4, refundResults.size)
+        assertTrue(refundResults.all { it is RefundOutcome.Refunded })
+        val refundEntryIds = refundResults.map { (it as RefundOutcome.Refunded).result.refundJournalEntryId }.toSet()
+        assertEquals(1, refundEntryIds.size)
+
+        assertZeroSumAccountingInvariant(expectedTotal = 29_000L, expectedEntries = 12L, acctA = acctA, acctB = acctB)
+    }
+
+    private fun buildMixedWorkloadTasks(
+        refunds: RefundRepository,
+        acctA: UUID,
+        acctB: UUID,
+        payA1Id: UUID,
+    ): List<() -> Any> = buildList {
+        repeat(4) { add { payments.credit(acctA, 500L, "mix-dup-cr-a", "Dup top-up") } }
+        repeat(4) { add { payments.pay(PaymentRequestDto(acctB.toString(), 600L, "Dup Shop B", "mix-dup-pay-b"), null) } }
+        repeat(4) { add { refunds.refund(payA1Id, "mix-dup-ref-a1", null, actor = "admin:invariant-test") } }
+        repeat(2) { i -> add { payments.credit(acctA, 300L, "mix-fresh-cr-a-$i", "Fresh top-up $i") } }
+        repeat(2) { i ->
+            add { payments.pay(PaymentRequestDto(acctB.toString(), 400L, "Fresh Shop B", "mix-fresh-pay-b-$i"), null) }
+        }
+    }
+
+    private fun runConcurrentTasks(tasks: List<() -> Any>): List<Result<Any>> {
+        val pool = Executors.newFixedThreadPool(tasks.size)
+        val ready = CountDownLatch(tasks.size)
+        val start = CountDownLatch(1)
+        try {
+            val futures = tasks.map { task ->
+                pool.submit<Result<Any>> {
+                    ready.countDown()
+                    start.await(5, TimeUnit.SECONDS)
+                    runCatching(task)
+                }
+            }
+            ready.await(5, TimeUnit.SECONDS)
+            start.countDown()
+            return futures.map { it.get(15, TimeUnit.SECONDS) }
+        } finally {
+            pool.shutdownNow()
+        }
+    }
+
+    private fun assertZeroSumAccountingInvariant(expectedTotal: Long, expectedEntries: Long, acctA: UUID, acctB: UUID) {
+        val (debitTotal, creditTotal) = ledger.ledgerTotals()
+        assertEquals(debitTotal, creditTotal)
+        assertEquals(expectedTotal, debitTotal)
+        assertEquals(expectedEntries, transaction { JournalEntriesTable.selectAll().count() })
+        assertEquals(expectedEntries * 2, transaction { LedgerLinesTable.selectAll().count() })
+
+        val netByAccount = computeNetLedgerBalancesByAccount()
+        assertEquals(0L, netByAccount.values.sum(), "Net ledger balance sum across all accounts must be zero")
+        assertEquals(9_600L, netByAccount[acctA])
+        assertEquals(7_600L, netByAccount[acctB])
+        assertEquals(3_900L, netByAccount[SystemAccounts.MERCHANT_CLEARING_ID])
+        assertEquals(-21_100L, netByAccount[SystemAccounts.TREASURY_ID])
+
+        val report = ledger.reconcile()
+        assertTrue(report.balanced, "Expected balanced reconciliation, got $report")
+        assertTrue(report.discrepancies.isEmpty())
+        assertEquals(3, report.checkedAccounts) // acctA + acctB + merchant clearing
+        assertEquals(expectedTotal, report.totalDebitCents)
+        assertEquals(expectedTotal, report.totalCreditCents)
+    }
+
+    private fun computeNetLedgerBalancesByAccount(): Map<UUID, Long> = transaction {
+        val nets = mutableMapOf<UUID, Long>()
+        LedgerLinesTable.selectAll().forEach { row ->
+            val id = row[LedgerLinesTable.accountId]
+            val signed = when (LedgerDirection.valueOf(row[LedgerLinesTable.direction])) {
+                LedgerDirection.CREDIT -> row[LedgerLinesTable.amountCents]
+                LedgerDirection.DEBIT -> -row[LedgerLinesTable.amountCents]
+            }
+            nets[id] = Math.addExact(nets[id] ?: 0L, signed)
+        }
+        nets
+    }
+
+    private fun insertCustomerAccount(name: String): UUID {
+        val id = UUID.randomUUID()
+        val now = OffsetDateTime.now()
+        transaction {
+            AccountsTable.insert {
+                it[AccountsTable.id] = id
+                it[ownerName] = name
+                it[email] = "acct-$id@example.test"
+                it[balance] = 0L
+                it[currency] = "BRL"
+                it[status] = "ACTIVE"
+                it[createdAt] = now
+                it[updatedAt] = now
+            }
+        }
+        return id
     }
 }

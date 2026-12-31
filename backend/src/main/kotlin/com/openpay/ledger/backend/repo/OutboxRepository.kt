@@ -164,8 +164,10 @@ class OutboxRepository {
     fun listSummaries(
         status: OutboxEventStatus? = null,
         limit: Int = DEFAULT_LIST_LIMIT,
+        offset: Long = 0L,
     ): List<OutboxEventSummaryDto> = transaction {
         require(limit in 1..MAX_LIST_LIMIT) { "limit must be between 1 and $MAX_LIST_LIMIT" }
+        require(offset >= 0L) { "offset must be non-negative" }
         val query = if (status != null) {
             OutboxEventsTable.selectAll().where { OutboxEventsTable.status eq status.name }
         } else {
@@ -177,6 +179,7 @@ class OutboxRepository {
                 OutboxEventsTable.id to SortOrder.DESC,
             )
             .limit(limit)
+            .offset(offset)
             .map(::rowToSummaryDto)
     }
 

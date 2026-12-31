@@ -153,10 +153,57 @@ class AdminOutboxListTest {
             "/api/v1/admin/outbox?limit=201",
             "/api/v1/admin/outbox?limit=abc",
             "/api/v1/admin/outbox?limit=1&limit=2",
+            "/api/v1/admin/outbox?offset=-1",
+            "/api/v1/admin/outbox?offset=abc",
+            "/api/v1/admin/outbox?offset=",
+            "/api/v1/admin/outbox?offset=0&offset=1",
         ).forEach { path ->
             val badResp = client.get(path) { header(AdminAuth.HEADER_ADMIN_API_KEY, adminKey) }
             assertEquals(HttpStatusCode.BadRequest, badResp.status, "Expected 400 for $path")
         }
+
+        val minResp = getOutbox("/api/v1/admin/outbox?limit=1&offset=0")
+        assertEquals(1, minResp.limit)
+        assertEquals(1, minResp.events.size)
+
+        val maxResp = getOutbox("/api/v1/admin/outbox?limit=200&offset=0")
+        assertEquals(OutboxRepository.MAX_LIST_LIMIT, maxResp.limit)
+        assertEquals(3, maxResp.events.size)
+    }
+
+    @Test
+    fun listOutboxSupportsLimitAndOffsetSlicingWithDeterministicOrderingAndStatusFilter() = testApplication {
+        val base = OffsetDateTime.of(2026, 5, 1, 14, 0, 0, 0, ZoneOffset.UTC)
+        val oldestId = outbox.enqueue(draft("{}"), now = base)
+        val tieA = outbox.enqueue(draft("{}"), now = base.plusSeconds(10))
+        val tieB = outbox.enqueue(draft("{}"), now = base.plusSeconds(10))
+        val midId = outbox.enqueue(draft("{}"), now = base.plusSeconds(20))
+        val newestId = outbox.enqueue(draft("{}"), now = base.plusSeconds(30))
+        val sentId = outbox.enqueue(draft("{}"), now = base.plusSeconds(40))
+        outbox.markSent(sentId, now = base.plusSeconds(41))
+
+        val expectedPending = listOf(newestId, midId)
+            .map { it.toString() } +
+            listOf(tieA.toString(), tieB.toString()).sortedDescending() +
+            listOf(oldestId.toString())
+
+        application {
+            module(
+                outboxWorkerConfig = OutboxWorkerConfig(enabled = false),
+                outboxRepository = outbox,
+                adminAuthConfig = adminConfig,
+            )
+        }
+
+        val page0 = getOutbox("/api/v1/admin/outbox?status=PENDING&limit=2&offset=0")
+        val page1 = getOutbox("/api/v1/admin/outbox?status=PENDING&limit=2&offset=2")
+        val page2 = getOutbox("/api/v1/admin/outbox?status=PENDING&limit=2&offset=4")
+        val pastEnd = getOutbox("/api/v1/admin/outbox?status=PENDING&limit=2&offset=10")
+
+        assertEquals(expectedPending.subList(0, 2), page0.events.map { it.id })
+        assertEquals(expectedPending.subList(2, 4), page1.events.map { it.id })
+        assertEquals(expectedPending.subList(4, 5), page2.events.map { it.id })
+        assertTrue(pastEnd.events.isEmpty())
     }
 
     @Test
