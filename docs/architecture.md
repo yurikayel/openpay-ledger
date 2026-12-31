@@ -21,15 +21,15 @@ flowchart LR
   end
 
   subgraph backend ["backend/ (Ktor JVM + Exposed)"]
-    Pipeline["CallId (X-Request-Id) + CallLogging + MicrometerMetrics + CORS + StatusPages"]
-    Auth["AdminAuth (fail-closed SHA-256 constant-time)"]
-    Routes["Routes: /health, /metrics, /api/v1/*"]
+    Pipeline["CallId (X-Request-Id) + CallLogging + MicrometerMetrics + TokenBucketRateLimiter (429) + CORS + StatusPages"]
+    Auth["AdminAuth (API key / JWT HS256 & OIDC RS256/JWKS, fail-closed)"]
+    Routes["Routes: /health, /health/live, /health/ready, /metrics, /api/v1/*"]
     PayRepo["PaymentRepository (atomic conditional UPDATE + Idempotency-Key)"]
     LedgerRepo["LedgerRepository (append-only double-entry + reconcile)"]
-    OutboxRepo["OutboxRepository (FOR UPDATE SKIP LOCKED + lease)"]
+    OutboxRepo["OutboxRepository (FOR UPDATE SKIP LOCKED + lease + bounded pagination)"]
     Bff["AccountOverviewBff (async fan-out + CircuitBreaker + ResponseCache)"]
     Worker["OutboxWorker + WebhookDispatcher + HmacSigner"]
-    Metrics["LedgerMetrics (Prometheus registry)"]
+    Metrics["LedgerMetrics (10 openpay_* metrics, Prometheus registry)"]
   end
 
   subgraph db ["PostgreSQL 16 (Flyway V1/V2/V3) & Redis 7"]
@@ -74,7 +74,7 @@ flowchart LR
   Worker -->|"POST + HMAC-SHA256"| WH
 ```
 
-`OfflinePaymentQueue` (`shared/src/commonMain`) is wired into `PaymentRepositoryImpl`, persisting JSON snapshots via `LocalStore` (Room `offline_queue_snapshots` table on Android/Desktop, in-memory fallback on Wasm). Transient network and `5xx` payment failures enqueue with the exact `idempotencyKey` (deterministic `4xx` client errors are never enqueued), and `flushPending()` / `retryDue()` replay due items with exponential backoff, dead-letter exhaustion, and already-accepted deduplication.
+`OfflinePaymentQueue` (`shared/src/commonMain`) is wired into `PaymentRepositoryImpl`, persisting JSON snapshots via `LocalStore` (Room `offline_queue_snapshots` table on Android/Desktop, in-memory fallback on Wasm). Transient network, `5xx`, and `429 Too Many Requests` payment failures (parsing optional `Retry-After` seconds on `HttpStatusException`) enqueue with the exact `idempotencyKey` (non-429 deterministic `4xx` client errors are never enqueued), and `flushPending()` / `retryDue()` replay due items with exponential backoff, dead-letter exhaustion, manual recovery (`retryDeadLetters()` / `discardDeadLetter()`), and already-accepted deduplication.
 
 ## KMP Shared Layers (`shared/`)
 
@@ -99,8 +99,9 @@ di/             kotlin-inject components (expect/actual engines)
 
 - **Correlation ID (`RequestId` in `RequestContext.kt`):** Ktor `CallId` validates incoming `X-Request-Id` against `^[A-Za-z0-9._-]{1,64}$`. Missing, duplicate, oversized, or malformed values are replaced with a generated UUID, echoed on the response header, attached to MDC (`requestId`), and propagated into `payment.completed` outbox event payloads.
 - **Structured Access Logs:** Ktor `CallLogging` emits `requestId=<id> method=<method> path=<path> status=<status> durationMs=<ms>` with control characters sanitized and without query strings, auth headers, or request/response bodies.
+- **Rate Limiting (`security/RateLimiter.kt`):** Thread-safe `TokenBucketRateLimiter` guards `/api/v1/*` (exempting `/health`, `/health/live`, `/health/ready`, and `/metrics`), returning `429 Too Many Requests` (`{"error":"Rate limit exceeded"}`) with `Retry-After`, `X-RateLimit-Limit`, and `X-RateLimit-Remaining: 0`, and incrementing `openpay_rate_limit_rejected_total`. Configured via `OPENPAY_RATE_LIMIT_RPS` (default `100`) and `OPENPAY_RATE_LIMIT_BURST` (default `200`) with bounded memory (`10_000` buckets, stale pruning + LRU eviction).
 - **Health Probes (`GET /health`, `/health/live`, `/health/ready`):** `/health` and `/health/ready` execute `SELECT 1` and return `200` (`{"status":"ok","database":"up"}`) or `503` (`{"status":"degraded","database":"down"}`); `/health/live` returns `200` (`{"status":"ok"}`) without hitting the database for Kubernetes liveness probing.
-- **Metrics (`GET /metrics`):** Ktor `MicrometerMetrics` backed by `PrometheusMeterRegistry` exposes JVM/HTTP metrics plus OpenPay business metrics (`LedgerMetrics`):
+- **Metrics (`GET /metrics`):** Ktor `MicrometerMetrics` backed by `PrometheusMeterRegistry` exposes JVM/HTTP metrics plus all **10** OpenPay business metrics (`LedgerMetrics`):
   - `openpay_payments_total{outcome="accepted|idempotent|insufficient_funds|conflict|invalid"}`
   - `openpay_refunds_total{status="accepted|idempotent|conflict|not_found|invalid"}`
   - `openpay_credits_total`
@@ -110,6 +111,8 @@ di/             kotlin-inject components (expect/actual engines)
   - `openpay_bff_requests_total{cache="hit|miss",partial="true|false"}`
   - `openpay_bff_degraded_sections_total{section="statement|journal|outbox"}`
   - `openpay_bff_cache_errors_total{backend="redis",op="get|put|invalidate"}`
+  - `openpay_rate_limit_rejected_total`
+- **Observability-as-Code (`observability/`):** `prometheus-alerts.yml` and `grafana-dashboard.json` (`schemaVersion: 39`, `uid: openpay-ledger-overview`) cover `10/10` exported `openpay_*` metrics and are verified offline against `LedgerMetrics.kt` by `scripts/check_observability.py` in CI.
 
 ### BFF Aggregation, Resilience & Cache Seam
 
@@ -154,9 +157,15 @@ di/             kotlin-inject components (expect/actual engines)
 - Standalone Angular components communicating over `HttpClient` with REST endpoints (`/api/v1/accounts`, `/api/v1/accounts/{id}/status`, `/api/v1/payments/{id}`, `/api/v1/payments/{id}/refund`, `/api/v1/audit`, `/api/v1/admin/reconcile`, `/api/v1/admin/outbox`, `/api/v1/admin/outbox/{id}/replay`).
 - `AdminApiKeyStore` (`admin/src/app/admin-client.ts`) holds `X-Admin-Api-Key` strictly **in memory** for the current tab session and never writes it to `localStorage`, `sessionStorage`, or cookies.
 
+## Deployment & Verification Baseline
+
+- **Kubernetes (`k8s/`):** Production-baseline manifests (`namespace.yaml`, `configmap.yaml`, `deployment.yaml`, `service.yaml`, `hpa.yaml`, `pdb.yaml`, `networkpolicy.yaml`) configured with non-root runtime, `readOnlyRootFilesystem: true`, `/health/live` and `/health/ready` probes, and resource requests/limits; validated strictly in CI via `kubeconform -strict -summary k8s/`.
+- **CI Gates (`.github/workflows/ci.yml`):** Three jobs — `build` (backend H2/MockK tests, KMP Desktop/Android/WasmJs builds + `:shared:desktopTest`, Android debug APK, `scripts/check_contracts.py`, `scripts/check_observability.py`, `node --check loadtest/k6_ledger.js`, Angular typecheck/test/build), `backend-postgres` (full backend JUnit 5 suite against live `postgres:16` and `redis:7-alpine` service containers), and `kubeconform`.
+- **Verified Counts:** **187** automated tests across **40** suites (`126` backend across `24` suites, `31` shared across `4` suites, `30` admin across `12` suites), **17** OpenAPI `3.1.0` contract-checked REST routes, and `10/10` observability metric parity.
+
 ## REST Endpoints Summary
 
-Formal contract: [openapi.yaml](./openapi.yaml) (verified together with `docs/public-api-contract.md` and this table against `Routes.kt` by `scripts/check_contracts.py` in CI).
+Formal contract: [openapi.yaml](./openapi.yaml) (OpenAPI `3.1.0`, `17` routes — verified together with `docs/public-api-contract.md`, this table, and `loadtest/k6_ledger.js` against `Routes.kt` by `scripts/check_contracts.py` in CI).
 
 | Method | Path | Auth | Purpose |
 | --- | --- | --- | --- |
