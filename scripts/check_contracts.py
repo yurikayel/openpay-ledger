@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify OpenAPI 3.0 spec, docs tables, and k6 load test stay in sync with Ktor Routes.kt."""
+"""Verify OpenAPI 3.1 spec, docs tables, and k6 load test stay in sync with Ktor Routes.kt."""
 
 from __future__ import annotations
 
@@ -29,6 +29,8 @@ K6_PAYLOAD_KEY_RE = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*[,:]", re.MULTIL
 REF_KEY = "$ref"
 ADMIN_AUTH_TOKEN = "authorizeAdmin("
 API_KEY_SCHEME = "ApiKeyAuth"
+BEARER_AUTH_SCHEME = "bearerAuth"
+RATE_LIMITED_PREFIX = "/api/v1/"
 
 
 def find_block_end(source: str, open_brace_index: int) -> int:
@@ -99,22 +101,59 @@ def extract_openapi_routes(doc: dict[str, Any]) -> dict[tuple[str, str], bool]:
     return operations
 
 
+def has_nullable_keyword(node: Any) -> bool:
+    if isinstance(node, dict):
+        if "nullable" in node:
+            return True
+        return any(has_nullable_keyword(value) for value in node.values())
+    if isinstance(node, list):
+        return any(has_nullable_keyword(item) for item in node)
+    return False
+
+
+def validate_security_and_rate_limits(doc: dict[str, Any], errors: list[str]) -> None:
+    schemes = ((doc.get("components") or {}).get("securitySchemes")) or {}
+    for required_scheme in (API_KEY_SCHEME, BEARER_AUTH_SCHEME):
+        if required_scheme not in schemes:
+            errors.append(f"openapi.yaml missing securityScheme: {required_scheme}")
+
+    valid_methods = {"get", "post", "patch", "put", "delete"}
+    for path, path_item in (doc.get("paths") or {}).items():
+        if not isinstance(path_item, dict):
+            continue
+        for method, spec in path_item.items():
+            if method.lower() not in valid_methods or not isinstance(spec, dict):
+                continue
+            security = spec.get("security") or []
+            has_api_key = any(isinstance(entry, dict) and API_KEY_SCHEME in entry for entry in security)
+            has_bearer = any(isinstance(entry, dict) and BEARER_AUTH_SCHEME in entry for entry in security)
+            if has_api_key != has_bearer:
+                errors.append(
+                    f"openapi.yaml {method.upper()} {path} must declare both {API_KEY_SCHEME} and {BEARER_AUTH_SCHEME}"
+                )
+            if path.startswith(RATE_LIMITED_PREFIX) and "429" not in (spec.get("responses") or {}):
+                errors.append(f"openapi.yaml rate-limited route missing 429 response: {method.upper()} {path}")
+
+
 def validate_openapi_structure(doc: Any, errors: list[str]) -> dict[str, Any]:
     if not isinstance(doc, dict):
         errors.append("openapi.yaml root must be a YAML mapping")
         return {}
     version = str(doc.get("openapi", ""))
-    if not version.startswith("3."):
-        errors.append(f"Expected OpenAPI 3.x version, got '{version}'")
+    if not version.startswith("3.1"):
+        errors.append(f"Expected OpenAPI 3.1.x version, got '{version}'")
     info = doc.get("info")
     if not isinstance(info, dict) or not info.get("title") or not info.get("version"):
         errors.append("openapi.yaml must define info.title and info.version")
     paths = doc.get("paths")
     if not isinstance(paths, dict) or not paths:
         errors.append("openapi.yaml must define a non-empty paths mapping")
+    if has_nullable_keyword(doc):
+        errors.append("openapi.yaml uses OpenAPI 3.0 'nullable'; use JSON Schema 2020-12 type unions or anyOf")
     for ref in collect_refs(doc):
         if not resolve_ref(doc, ref):
             errors.append(f"Unresolved $ref in openapi.yaml: {ref}")
+    validate_security_and_rate_limits(doc, errors)
     return doc
 
 
@@ -230,7 +269,7 @@ def main() -> int:
 
     print(
         f"Contract checks passed: {len(ktor_routes)} routes in sync "
-        f"(openapi.yaml, public-api-contract.md & architecture.md <-> Routes.kt, admin auth parity, k6_ledger.js routes & payload)."
+        f"(OpenAPI 3.1 openapi.yaml, public-api-contract.md & architecture.md <-> Routes.kt, admin auth parity, k6_ledger.js routes & payload)."
     )
     return 0
 

@@ -3,7 +3,7 @@
 [![CI](https://github.com/yurikayel/openpay-ledger/actions/workflows/ci.yml/badge.svg)](https://github.com/yurikayel/openpay-ledger/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 
-Transactional digital wallet and **double-entry ledger** monorepo showcasing **JVM/Kotlin backend engineering** (ACID conditional debits, append-only double-entry bookkeeping, compensating refunds, `FOR UPDATE SKIP LOCKED` outbox worker, HMAC-SHA256 webhooks, OpenAPI 3.0 contract checks, and real **PostgreSQL 16** CI) paired with **KMP Compose** clients (`android`, `desktop`, `wasmJs` with `roomMain` isolation), **kotlin-inject**, **Room**, and an **Angular** admin backoffice.
+Transactional digital wallet and **double-entry ledger** monorepo showcasing **JVM/Kotlin backend engineering** (ACID conditional debits, append-only double-entry bookkeeping, compensating refunds, `FOR UPDATE SKIP LOCKED` outbox worker, HMAC-SHA256 webhooks, OpenAPI 3.1 contract checks, and real **PostgreSQL 16** CI) paired with **KMP Compose** clients (`android`, `desktop`, `wasmJs` with `roomMain` isolation), **kotlin-inject**, **Room**, and an **Angular** admin backoffice.
 
 Fictional domain demonstrating modular client-server architecture, transactional outbox, and idempotent payment processing.
 
@@ -172,7 +172,7 @@ To run backend tests against PostgreSQL 16 and Redis 7 locally, set `OPENPAY_TES
 
 ## API Endpoints
 
-Full OpenAPI 3.0 specification: [docs/openapi.yaml](./docs/openapi.yaml)
+Full OpenAPI 3.1 specification: [docs/openapi.yaml](./docs/openapi.yaml)
 
 | Method | Path | Description |
 |--------|------|-------------|
@@ -276,7 +276,7 @@ Versioned monitoring assets aligned with `LedgerMetrics.kt` (ready to import int
 
 - [Security Policy](./SECURITY.md)
 - [On-Call Playbook](./docs/ONCALL_PLAYBOOK.md)
-- [OpenAPI 3.0 Spec](./docs/openapi.yaml)
+- [OpenAPI 3.1 Spec](./docs/openapi.yaml)
 - [Architecture](./docs/architecture.md)
 - [ADR 001 — Offline-first statement](./docs/adr/001-offline-first-statement.md)
 - [Public API Contract](./docs/public-api-contract.md)
