@@ -1,4 +1,4 @@
-openapi: 3.0.3
+openapi: 3.1.0
 info:
   title: OpenPay Ledger API
   version: 1.0.0
@@ -11,6 +11,11 @@ info:
     (validated against `^[A-Za-z0-9._-]{1,64}$`; missing, duplicated, or invalid values are replaced
     with a generated UUID, echoed on responses, logged in structured access logs, and propagated
     into `payment.completed` and `PAYMENT_REFUNDED` outbox event payloads).
+    All `/api/v1/*` routes are protected by a per-client `TokenBucketRateLimiter`
+    (`OPENPAY_RATE_LIMIT_RPS`, default `100`; `OPENPAY_RATE_LIMIT_BURST`, default `200`) returning
+    `X-RateLimit-Limit` / `X-RateLimit-Remaining` and HTTP `429 Too Many Requests` with `Retry-After`
+    when throttled. Operational probes (`/health`, `/health/live`, `/health/ready`) and `/metrics`
+    are exempt from rate limiting.
 servers:
   - url: http://localhost:8080
     description: Local development server
@@ -73,13 +78,15 @@ paths:
         `openpay_refunds_total{status="accepted|idempotent|conflict|not_found|invalid"}`,
         `openpay_credits_total`, `openpay_outbox_pending`, `openpay_outbox_dlq`,
         `openpay_outbox_replayed_total`, `openpay_bff_requests_total{cache="hit|miss",partial="true|false"}`,
-        and `openpay_bff_degraded_sections_total{section="statement|journal|outbox"}`.
+        `openpay_bff_degraded_sections_total{section="statement|journal|outbox"}`,
+        `openpay_bff_cache_errors_total{backend="redis",op="get|put|invalidate"}`,
+        and `openpay_rate_limit_rejected_total`.
       operationId: getMetrics
       responses:
         '200':
-          description: Prometheus text exposition format (version 0.0.4)
+          description: Prometheus text exposition format (version 0.0.4, UTF-8)
           content:
-            text/plain; version=0.0.4:
+            text/plain; version=0.0.4; charset=utf-8:
               schema:
                 type: string
 
@@ -95,7 +102,8 @@ paths:
         `partial: true` and `degradedSections` instead of cascading `500`.
 
         Responses use the pluggable `ResponseCache` seam (default: bounded `InMemoryTtlCache`, 5s TTL,
-        cache key `bff:overview:{id}:{limit}`; Redis is a future distributed adapter). Only complete
+        cache key `bff:overview:{id}:{limit}`; setting `REDIS_URL` enables fail-open `RedisResponseCache`
+        with Lettuce `PSETEX`/`DEL` and a `200 ms` command timeout). Only complete
         (`partial: false`) responses are cached; partial responses return `Cache-Control: no-store`.
       operationId: getAccountOverviewBff
       parameters:
@@ -139,6 +147,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ApiError'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
 
   /api/v1/accounts:
     get:
@@ -153,6 +163,8 @@ paths:
                 type: array
                 items:
                   $ref: '#/components/schemas/AccountDto'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
 
   /api/v1/accounts/{id}:
     get:
@@ -175,6 +187,8 @@ paths:
                 $ref: '#/components/schemas/ApiError'
         '404':
           description: Account not found
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
 
   /api/v1/accounts/{id}/statement:
     get:
@@ -208,6 +222,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ApiError'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
 
   /api/v1/accounts/{id}/journal:
     get:
@@ -240,6 +256,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ApiError'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
 
   /api/v1/accounts/{id}/status:
     patch:
@@ -247,7 +265,7 @@ paths:
       operationId: updateAccountStatus
       security:
         - ApiKeyAuth: []
-        - BearerAuth: []
+        - bearerAuth: []
       parameters:
         - $ref: '#/components/parameters/AccountId'
         - $ref: '#/components/parameters/AdminActor'
@@ -284,6 +302,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ApiError'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
         '503':
           description: Admin authentication is not configured (fail-closed)
           content:
@@ -336,6 +356,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ApiError'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
         '503':
           description: Database unavailable
           content:
@@ -352,7 +374,7 @@ paths:
       operationId: getPaymentSummary
       security:
         - ApiKeyAuth: []
-        - BearerAuth: []
+        - bearerAuth: []
       parameters:
         - name: id
           in: path
@@ -392,6 +414,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ApiError'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
         '503':
           description: Admin authentication is not configured (fail-closed)
           content:
@@ -412,7 +436,7 @@ paths:
       operationId: refundPayment
       security:
         - ApiKeyAuth: []
-        - BearerAuth: []
+        - bearerAuth: []
       parameters:
         - name: id
           in: path
@@ -477,6 +501,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ApiError'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
         '503':
           description: Admin authentication is not configured (fail-closed)
           content:
@@ -493,7 +519,7 @@ paths:
       operationId: listAuditEvents
       security:
         - ApiKeyAuth: []
-        - BearerAuth: []
+        - bearerAuth: []
       parameters:
         - name: limit
           in: query
@@ -548,6 +574,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ApiError'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
         '503':
           description: Admin authentication is not configured (fail-closed)
           content:
@@ -566,7 +594,7 @@ paths:
       operationId: reconcileLedger
       security:
         - ApiKeyAuth: []
-        - BearerAuth: []
+        - bearerAuth: []
       responses:
         '200':
           description: Reconciliation report
@@ -586,6 +614,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ApiError'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
         '503':
           description: Admin authentication is not configured (fail-closed)
           content:
@@ -603,7 +633,7 @@ paths:
       operationId: listOutboxEvents
       security:
         - ApiKeyAuth: []
-        - BearerAuth: []
+        - bearerAuth: []
       parameters:
         - name: status
           in: query
@@ -647,6 +677,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ApiError'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
         '503':
           description: Admin authentication is not configured (fail-closed)
           content:
@@ -664,7 +696,7 @@ paths:
       operationId: replayOutboxEvent
       security:
         - ApiKeyAuth: []
-        - BearerAuth: []
+        - bearerAuth: []
       parameters:
         - name: id
           in: path
@@ -710,6 +742,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ApiError'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
         '503':
           description: Admin authentication is not configured (fail-closed)
           content:
@@ -728,7 +762,7 @@ components:
         SHA-256 + `MessageDigest.isEqual`. When `OPENPAY_ADMIN_API_KEY`, `OPENPAY_JWT_SECRET`,
         and `OPENPAY_JWT_JWKS_URL` are all unset, admin endpoints fail closed with `503` unless
         `OPENPAY_ALLOW_INSECURE_ADMIN=true` is explicitly enabled for local development.
-    BearerAuth:
+    bearerAuth:
       type: http
       scheme: bearer
       bearerFormat: JWT
@@ -787,9 +821,9 @@ components:
       required: false
       description: |
         Optional correlation ID matching `^[A-Za-z0-9._-]{1,64}$`. Echoed on the response header,
-        attached to structured access logs and MDC, and propagated into `payment.completed` outbox
-        payloads. Missing, duplicated, or invalid values are replaced with a server-generated UUID
-        to prevent log injection.
+        attached to structured access logs and MDC, and propagated into `payment.completed` and
+        `PAYMENT_REFUNDED` outbox payloads. Missing, duplicated, or invalid values are replaced
+        with a server-generated UUID to prevent log injection.
       schema:
         type: string
         pattern: '^[A-Za-z0-9._-]{1,64}$'
@@ -802,6 +836,41 @@ components:
         type: string
         pattern: '^[A-Za-z0-9._-]{1,64}$'
         maxLength: 64
+    RateLimitLimit:
+      description: Maximum burst token capacity configured for the per-client rate limiter.
+      schema:
+        type: integer
+        format: int32
+        minimum: 1
+    RateLimitRemaining:
+      description: Remaining tokens available in the caller's bucket for the current instant.
+      schema:
+        type: integer
+        format: int32
+        minimum: 0
+    RetryAfter:
+      description: Whole number of seconds the caller should wait before retrying after HTTP 429.
+      schema:
+        type: integer
+        format: int64
+        minimum: 1
+
+  responses:
+    TooManyRequests:
+      description: Per-client rate limit exceeded on `/api/v1/*`
+      headers:
+        Retry-After:
+          $ref: '#/components/headers/RetryAfter'
+        X-RateLimit-Limit:
+          $ref: '#/components/headers/RateLimitLimit'
+        X-RateLimit-Remaining:
+          $ref: '#/components/headers/RateLimitRemaining'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiError'
+          example:
+            error: Rate limit exceeded
 
   schemas:
     HealthResponseDto:
@@ -869,8 +938,7 @@ components:
           format: int64
           minimum: 1
         counterparty:
-          type: string
-          nullable: true
+          type: [string, "null"]
         createdAtIso:
           type: string
           format: date-time
@@ -923,8 +991,7 @@ components:
           type: string
           enum: [COMPLETED, PENDING, FAILED, REFUNDED]
         counterparty:
-          type: string
-          nullable: true
+          type: [string, "null"]
         createdAt:
           type: string
           format: date-time
@@ -933,13 +1000,11 @@ components:
       type: object
       properties:
         idempotencyKey:
-          type: string
+          type: [string, "null"]
           maxLength: 128
-          nullable: true
         reason:
-          type: string
+          type: [string, "null"]
           maxLength: 200
-          nullable: true
 
     RefundResultDto:
       type: object
@@ -986,9 +1051,8 @@ components:
         entityType:
           type: string
         entityId:
-          type: string
+          type: [string, "null"]
           format: uuid
-          nullable: true
         createdAtIso:
           type: string
           format: date-time
@@ -1022,12 +1086,10 @@ components:
           type: string
           format: uuid
         transactionId:
-          type: string
+          type: [string, "null"]
           format: uuid
-          nullable: true
         idempotencyKey:
-          type: string
-          nullable: true
+          type: [string, "null"]
         entryType:
           type: string
           enum: [PAYMENT, CREDIT, ADJUSTMENT, REFUND]
@@ -1136,8 +1198,7 @@ components:
           type: string
           format: date-time
         lastError:
-          type: string
-          nullable: true
+          type: [string, "null"]
         createdAtIso:
           type: string
           format: date-time
@@ -1179,8 +1240,7 @@ components:
           type: string
           format: date-time
         lastError:
-          type: string
-          nullable: true
+          type: [string, "null"]
         createdAtIso:
           type: string
           format: date-time
@@ -1197,9 +1257,8 @@ components:
           items:
             $ref: '#/components/schemas/OutboxEventSummaryDto'
         statusFilter:
-          type: string
-          enum: [PENDING, SENT, FAILED, DEAD_LETTER]
-          nullable: true
+          type: [string, "null"]
+          enum: [PENDING, SENT, FAILED, DEAD_LETTER, null]
         limit:
           type: integer
           format: int32
@@ -1248,13 +1307,13 @@ components:
           items:
             $ref: '#/components/schemas/TransactionDto'
         journalTotals:
-          allOf:
+          anyOf:
             - $ref: '#/components/schemas/AccountJournalTotalsDto'
-          nullable: true
+            - type: "null"
         outboxSummary:
-          allOf:
+          anyOf:
             - $ref: '#/components/schemas/AccountOutboxSummaryDto'
-          nullable: true
+            - type: "null"
         partial:
           type: boolean
         degradedSections:
