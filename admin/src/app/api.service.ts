@@ -133,9 +133,10 @@ export class ApiService {
   listOutbox(
     status: OutboxStatusFilter = 'DEAD_LETTER',
     limit: number = DEFAULT_OUTBOX_LIMIT,
+    offset: number = 0,
   ): Observable<OutboxEventList> {
     return this.http.get<OutboxEventList>(
-      buildOutboxListUrl(this.base, status, limit),
+      buildOutboxListUrl(this.base, status, limit, offset),
       { headers: this.adminHeaders() },
     );
   }

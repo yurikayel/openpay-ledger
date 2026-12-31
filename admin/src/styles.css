@@ -35,6 +35,7 @@ code { background: #1e293b; padding: 1px 5px; border-radius: 4px; font-size: 0.9
 .bff-counts { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; font-size: 0.8em; }
 .warning-banner { background: #451a03; border: 1px solid #92400e; color: #fde68a; border-radius: 6px; padding: 8px 12px; margin-top: 10px; font-size: 0.9em; }
 .account-select { max-width: 240px; }
+.pagination-row { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; margin-top: 8px; font-size: 0.85em; }
 .replay-fallback { margin-top: 14px; padding-top: 12px; border-top: 1px solid #334155; }
 .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); border: 0; }
 .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 0.8em; font-weight: 600; }

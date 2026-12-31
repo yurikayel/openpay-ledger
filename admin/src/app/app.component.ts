@@ -265,6 +265,28 @@ import { RefundController } from './refund-controller';
             </tbody>
           </table>
         </div>
+        <div
+          class="pagination-row"
+          *ngIf="outbox.hasLoaded && (outbox.events.length > 0 || outbox.outboxOffset > 0)"
+        >
+          <span class="muted">{{ outbox.outboxRangeLabel }}</span>
+          <div class="inline-actions">
+            <button
+              class="secondary btn-sm"
+              (click)="outbox.prevOutboxPage()"
+              [disabled]="outbox.loading || !outbox.hasPrevOutboxPage"
+            >
+              Previous
+            </button>
+            <button
+              class="secondary btn-sm"
+              (click)="outbox.nextOutboxPage()"
+              [disabled]="outbox.loading || !outbox.hasNextOutboxPage"
+            >
+              Next
+            </button>
+          </div>
+        </div>
         <div class="replay-fallback">
           <p class="muted">Manual replay by UUID</p>
           <div class="controls-row">
@@ -446,7 +468,7 @@ export class AppComponent implements OnInit {
     getAccountOverview: (id, limit) => firstValueFrom(this.api.getAccountOverview(id, limit)),
   });
   readonly outbox = new OutboxController({
-    listOutbox: (status, limit) => firstValueFrom(this.api.listOutbox(status, limit)),
+    listOutbox: (status, limit, offset) => firstValueFrom(this.api.listOutbox(status, limit, offset)),
     replayOutboxEvent: (id) => firstValueFrom(this.api.replayOutboxEvent(id)),
     refreshReconcile: () => this.runReconcile(),
     refreshAudit: () => this.loadAudit(),
