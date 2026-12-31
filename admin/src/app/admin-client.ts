@@ -111,17 +111,33 @@ export function buildReconcileUrl(baseUrl: string): string {
   return `${normalizeBaseUrl(baseUrl)}/api/v1/admin/reconcile`;
 }
 
+export function clampPageOffset(offset: number | undefined): number {
+  if (offset === undefined) {
+    return 0;
+  }
+  const truncated = Math.trunc(offset);
+  if (!Number.isFinite(truncated) || truncated <= 0) {
+    return 0;
+  }
+  return truncated;
+}
+
 export function buildOutboxListUrl(
   baseUrl: string,
   status: OutboxStatusFilter = 'DEAD_LETTER',
   limit: number = DEFAULT_OUTBOX_LIMIT,
+  offset: number = 0,
 ): string {
   const safeLimit = clampPageLimit(limit, DEFAULT_OUTBOX_LIMIT, MAX_OUTBOX_LIMIT);
+  const safeOffset = clampPageOffset(offset);
   const params = new URLSearchParams();
   if (status !== 'ALL') {
     params.set('status', status);
   }
   params.set('limit', String(safeLimit));
+  if (safeOffset > 0) {
+    params.set('offset', String(safeOffset));
+  }
   return `${normalizeBaseUrl(baseUrl)}/api/v1/admin/outbox?${params.toString()}`;
 }
 

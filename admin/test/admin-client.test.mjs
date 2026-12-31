@@ -27,6 +27,7 @@ const {
   canRefundPayment,
   canReplayOutboxEvent,
   clampPageLimit,
+  clampPageOffset,
   extractErrorMessage,
   extractHttpStatus,
   formatBffErrorMessage,
@@ -152,6 +153,30 @@ describe('URL builders', () => {
       buildOutboxListUrl(base, 'PENDING', -3),
       'http://localhost:8080/api/v1/admin/outbox?status=PENDING&limit=1',
     );
+    assert.equal(
+      buildOutboxListUrl(base, 'DEAD_LETTER', 25, 50),
+      'http://localhost:8080/api/v1/admin/outbox?status=DEAD_LETTER&limit=25&offset=50',
+    );
+    assert.equal(
+      buildOutboxListUrl(base, 'ALL', 50, 100),
+      'http://localhost:8080/api/v1/admin/outbox?limit=50&offset=100',
+    );
+    assert.equal(
+      buildOutboxListUrl(base, 'FAILED', 25, 0),
+      'http://localhost:8080/api/v1/admin/outbox?status=FAILED&limit=25',
+    );
+    assert.equal(
+      buildOutboxListUrl(base, 'FAILED', 25, -10),
+      'http://localhost:8080/api/v1/admin/outbox?status=FAILED&limit=25',
+    );
+    assert.equal(
+      buildOutboxListUrl(base, 'FAILED', 25, 12.9),
+      'http://localhost:8080/api/v1/admin/outbox?status=FAILED&limit=25&offset=12',
+    );
+    assert.equal(clampPageOffset(undefined), 0);
+    assert.equal(clampPageOffset(Number.NaN), 0);
+    assert.equal(clampPageOffset(-5), 0);
+    assert.equal(clampPageOffset(25.7), 25);
   });
 });
 
@@ -189,8 +214,8 @@ describe('OutboxController (listing, filter, empty state, and replay flow)', () 
   it('loads DEAD_LETTER events by default and supports changing status filter to empty state', async () => {
     const calls = [];
     const controller = new OutboxController({
-      async listOutbox(status, limit) {
-        calls.push([status, limit]);
+      async listOutbox(status, limit, offset) {
+        calls.push([status, limit, offset]);
         return status === 'DEAD_LETTER'
           ? { events: [sampleDlq], statusFilter: status, limit }
           : { events: [], statusFilter: status, limit };
@@ -205,16 +230,119 @@ describe('OutboxController (listing, filter, empty state, and replay flow)', () 
     await controller.load();
     assert.equal(controller.hasLoaded, true);
     assert.equal(controller.loading, false);
+    assert.equal(controller.outboxOffset, 0);
     assert.equal(controller.events.length, 1);
-    assert.deepEqual(calls, [['DEAD_LETTER', DEFAULT_OUTBOX_LIMIT]]);
+    assert.deepEqual(calls, [['DEAD_LETTER', DEFAULT_OUTBOX_LIMIT, 0]]);
 
     await controller.setFilter('FAILED');
     assert.equal(controller.statusFilter, 'FAILED');
+    assert.equal(controller.outboxOffset, 0);
     assert.deepEqual(controller.events, []);
     assert.equal(controller.error, '');
     assert.deepEqual(calls, [
-      ['DEAD_LETTER', DEFAULT_OUTBOX_LIMIT],
-      ['FAILED', DEFAULT_OUTBOX_LIMIT],
+      ['DEAD_LETTER', DEFAULT_OUTBOX_LIMIT, 0],
+      ['FAILED', DEFAULT_OUTBOX_LIMIT, 0],
+    ]);
+  });
+
+  it('paginates with nextOutboxPage/prevOutboxPage, clamps at 0, resets on filter change, and disables Next on short page', async () => {
+    const calls = [];
+    const makeRow = (n) => ({ ...sampleDlq, id: `00000000-0000-0000-0000-${String(n).padStart(12, '0')}` });
+    const controller = new OutboxController({
+      async listOutbox(status, limit, offset) {
+        calls.push([status, limit, offset]);
+        if (status === 'SENT') {
+          return { events: [makeRow(99)], statusFilter: status, limit };
+        }
+        if (offset === 0) {
+          return { events: [makeRow(1), makeRow(2)], statusFilter: status, limit };
+        }
+        if (offset === 2) {
+          return { events: [makeRow(3)], statusFilter: status, limit };
+        }
+        return { events: [], statusFilter: status, limit };
+      },
+      async replayOutboxEvent() {
+        throw new Error('should not replay');
+      },
+      refreshReconcile() {},
+      refreshAudit() {},
+    });
+    controller.limit = 2;
+
+    assert.equal(controller.outboxOffset, 0);
+    assert.equal(controller.hasPrevOutboxPage, false);
+    assert.equal(controller.hasNextOutboxPage, false);
+    assert.equal(controller.outboxRangeLabel, '');
+
+    await controller.load();
+    assert.equal(controller.hasPrevOutboxPage, false);
+    assert.equal(controller.hasNextOutboxPage, true);
+    assert.equal(controller.outboxRangeLabel, 'Showing 1–2');
+
+    await controller.nextOutboxPage();
+    assert.equal(controller.outboxOffset, 2);
+    assert.equal(controller.hasPrevOutboxPage, true);
+    assert.equal(controller.hasNextOutboxPage, false);
+    assert.equal(controller.outboxRangeLabel, 'Showing 3–3');
+
+    await controller.nextOutboxPage();
+    assert.equal(controller.outboxOffset, 2);
+
+    await controller.prevOutboxPage();
+    assert.equal(controller.outboxOffset, 0);
+    assert.equal(controller.hasPrevOutboxPage, false);
+    assert.equal(controller.outboxRangeLabel, 'Showing 1–2');
+
+    await controller.prevOutboxPage();
+    assert.equal(controller.outboxOffset, 0);
+
+    await controller.nextOutboxPage();
+    assert.equal(controller.outboxOffset, 2);
+    await controller.setFilter('SENT');
+    assert.equal(controller.statusFilter, 'SENT');
+    assert.equal(controller.outboxOffset, 0);
+    assert.equal(controller.hasPrevOutboxPage, false);
+    assert.equal(controller.hasNextOutboxPage, false);
+    assert.equal(controller.outboxRangeLabel, 'Showing 1–1');
+
+    assert.deepEqual(calls, [
+      ['DEAD_LETTER', 2, 0],
+      ['DEAD_LETTER', 2, 2],
+      ['DEAD_LETTER', 2, 0],
+      ['DEAD_LETTER', 2, 2],
+      ['SENT', 2, 0],
+    ]);
+  });
+
+  it('clamps partial offset to 0 on prevOutboxPage and keeps Previous enabled on empty non-zero page', async () => {
+    const calls = [];
+    const controller = new OutboxController({
+      async listOutbox(status, limit, offset) {
+        calls.push([status, limit, offset]);
+        return { events: [], statusFilter: status, limit };
+      },
+      async replayOutboxEvent() {
+        throw new Error('should not replay');
+      },
+      refreshReconcile() {},
+      refreshAudit() {},
+    });
+    controller.limit = 50;
+    controller.outboxOffset = 10;
+
+    await controller.load();
+    assert.equal(controller.hasPrevOutboxPage, true);
+    assert.equal(controller.hasNextOutboxPage, false);
+    assert.equal(controller.outboxRangeLabel, 'Offset 10 (0 shown)');
+
+    await controller.prevOutboxPage();
+    assert.equal(controller.outboxOffset, 0);
+    assert.equal(controller.hasPrevOutboxPage, false);
+    assert.equal(controller.outboxRangeLabel, '0 shown');
+    assert.deepEqual(calls, [
+      ['DEAD_LETTER', 50, 10],
+      ['DEAD_LETTER', 50, 0],
     ]);
   });
 
