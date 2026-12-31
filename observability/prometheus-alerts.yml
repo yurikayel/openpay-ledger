@@ -1,0 +1,90 @@
+groups:
+  - name: openpay-ledger.rules
+    rules:
+      - alert: OpenPayOutboxDlqNonEmpty
+        expr: openpay_outbox_dlq > 0
+        for: 1m
+        labels:
+          severity: critical
+          service: openpay-ledger
+        annotations:
+          summary: "Dead-letter outbox events detected ({{ $value }})"
+          description: "openpay_outbox_dlq has been above 0 for at least 1 minute. Inspect /api/v1/admin/outbox?status=DEAD_LETTER and replay after confirming receiver health."
+          runbook: "docs/ONCALL_PLAYBOOK.md#1-stuck-or-growing-dead_letter-outbox-queue"
+
+      - alert: OpenPayOutboxPendingBacklog
+        expr: openpay_outbox_pending > 50
+        for: 5m
+        labels:
+          severity: warning
+          service: openpay-ledger
+        annotations:
+          summary: "Outbox pending backlog growing ({{ $value }})"
+          description: "openpay_outbox_pending has exceeded 50 events for 5 minutes. Verify OutboxWorker health, OUTBOX_WORKER_ENABLED, and downstream webhook latency."
+          runbook: "docs/ONCALL_PLAYBOOK.md#1-stuck-or-growing-dead_letter-outbox-queue"
+
+      - alert: OpenPayBffDegradedSections
+        expr: sum by (section) (rate(openpay_bff_degraded_sections_total[5m])) > 0
+        for: 2m
+        labels:
+          severity: warning
+          service: openpay-ledger
+        annotations:
+          summary: "BFF section '{{ $labels.section }}' is degrading"
+          description: "openpay_bff_degraded_sections_total is incrementing for section '{{ $labels.section }}', indicating timeouts or an open circuit breaker."
+          runbook: "docs/ONCALL_PLAYBOOK.md#4-bff-circuitbreaker-open--partial-true-responses"
+
+      - alert: OpenPayBffCacheErrors
+        expr: sum by (backend, op) (rate(openpay_bff_cache_errors_total[5m])) > 0
+        for: 2m
+        labels:
+          severity: warning
+          service: openpay-ledger
+        annotations:
+          summary: "BFF cache errors on {{ $labels.backend }} ({{ $labels.op }})"
+          description: "openpay_bff_cache_errors_total is incrementing for backend '{{ $labels.backend }}' operation '{{ $labels.op }}'. BFF is failing open to the database."
+          runbook: "docs/ONCALL_PLAYBOOK.md#5-redis-cache-degradation-openpay_bff_cache_errors_total-rising"
+
+      - alert: OpenPayRateLimitRejections
+        expr: rate(openpay_rate_limit_rejected_total[5m]) > 0
+        for: 2m
+        labels:
+          severity: warning
+          service: openpay-ledger
+        annotations:
+          summary: "API requests rejected with HTTP 429"
+          description: "openpay_rate_limit_rejected_total is incrementing. Review caller traffic, reverse proxy aggregation, and OPENPAY_RATE_LIMIT_RPS/BURST."
+          runbook: "docs/ONCALL_PLAYBOOK.md#7-api-rate-limit-spikes-429-too-many-requests"
+
+      - alert: OpenPayPaymentConflictSpike
+        expr: rate(openpay_payments_total{outcome="conflict"}[5m]) > 0.1
+        for: 2m
+        labels:
+          severity: warning
+          service: openpay-ledger
+        annotations:
+          summary: "Elevated payment conflict rate (HTTP 409)"
+          description: "openpay_payments_total{outcome=\"conflict\"} rate has exceeded 0.1/s for 2 minutes. Check Idempotency-Key reuse and verify /api/v1/admin/reconcile."
+          runbook: "docs/ONCALL_PLAYBOOK.md#3-concurrent-lost-update--double-refund-409-conflict-spikes"
+
+      - alert: OpenPayPaymentRejectionRatioHigh
+        expr: (sum(rate(openpay_payments_total{outcome=~"conflict|insufficient_funds|invalid"}[5m])) / clamp_min(sum(rate(openpay_payments_total[5m])), 1e-9)) > 0.1
+        for: 5m
+        labels:
+          severity: warning
+          service: openpay-ledger
+        annotations:
+          summary: "Payment rejection ratio above 10%"
+          description: "More than 10% of payment attempts (openpay_payments_total) are ending in conflict, insufficient_funds, or invalid outcomes over the last 5 minutes."
+          runbook: "docs/ONCALL_PLAYBOOK.md#3-concurrent-lost-update--double-refund-409-conflict-spikes"
+
+      - alert: OpenPayRefundConflictSpike
+        expr: rate(openpay_refunds_total{status="conflict"}[5m]) > 0.1
+        for: 2m
+        labels:
+          severity: warning
+          service: openpay-ledger
+        annotations:
+          summary: "Elevated refund conflict rate (HTTP 409)"
+          description: "openpay_refunds_total{status=\"conflict\"} rate has exceeded 0.1/s for 2 minutes. Inspect duplicate refund attempts and merchant-clearing balance."
+          runbook: "docs/ONCALL_PLAYBOOK.md#3-concurrent-lost-update--double-refund-409-conflict-spikes"
