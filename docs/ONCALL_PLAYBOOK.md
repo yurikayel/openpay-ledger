@@ -16,6 +16,7 @@ Operational runbook for **OpenPay Ledger** backend incidents. Every endpoint, me
 | BFF Redis cache errors | `openpay_bff_cache_errors_total{backend="redis",op="get|put|invalidate"}` / `REDIS_URL` | `cache/RedisResponseCache.kt` |
 | API rate limit rejections | `openpay_rate_limit_rejected_total` / `OPENPAY_RATE_LIMIT_RPS`, `OPENPAY_RATE_LIMIT_BURST` | `security/RateLimiter.kt` |
 | Structured access logs | `requestId=<id> method=<method> path=<path> status=<status> durationMs=<ms>` | `observability/RequestContext.kt` |
+| Observability-as-Code | `observability/prometheus-alerts.yml`, `observability/grafana-dashboard.json` (validated offline; import into your monitoring stack) | `scripts/check_observability.py` |
 
 All admin calls authenticate with either `X-Admin-Api-Key: <key>` or `Authorization: Bearer <jwt>` (HS256 with `scope` containing `ledger:admin`). Set `AUTH_HEADER` in your shell before running the commands below:
 

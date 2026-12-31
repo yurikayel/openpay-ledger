@@ -252,6 +252,14 @@ The backend installs Ktor `MicrometerMetrics` backed by `PrometheusMeterRegistry
 - `openpay_bff_cache_errors_total{backend="redis",op="get|put|invalidate"}` — fail-open Redis cache errors.
 - `openpay_rate_limit_rejected_total` — requests rejected with `429 Too Many Requests` by `TokenBucketRateLimiter` on `/api/v1/*`.
 
+### Observability-as-Code (`observability/`)
+
+Versioned monitoring assets aligned with `LedgerMetrics.kt` (ready to import into your own Prometheus / Grafana stack; not pre-deployed to any hosted cluster):
+
+- `observability/prometheus-alerts.yml` — Prometheus alert rules for DLQ depth, outbox backlog, BFF degraded sections, Redis cache errors, HTTP `429` rejections, and payment/refund `409` conflict spikes, linked to `docs/ONCALL_PLAYBOOK.md`.
+- `observability/grafana-dashboard.json` — Grafana dashboard (`schemaVersion: 39`, `uid: openpay-ledger-overview`) covering all `10` exported `openpay_*` metrics.
+- `scripts/check_observability.py` — offline validator enforced in CI that parses both files and guarantees zero drifted/unknown `openpay_*` metric names against `LedgerMetrics.kt`.
+
 ## How to verify in 60s
 
 1. **Zero-Docker tests (H2 + KMP + contracts + admin):** run `.\gradlew.bat :backend:test :shared:desktopTest :shared:compileKotlinWasmJs :webApp:compileKotlinWasmJs --no-daemon`, `python scripts/check_contracts.py`, and `cd admin && npm test`.
