@@ -327,7 +327,7 @@ paths:
           required: false
           description: |
             Optional idempotency key header. When present and non-blank, takes precedence over
-            `idempotencyKey` in the request body. Replays with matching `(accountId, amountCents)`
+            `idempotencyKey` in the request body. Replays with matching `(accountId, amountCents, counterparty)`
             return the original transaction; mismatched payloads return `409 Conflict`.
           schema:
             type: string
@@ -453,8 +453,8 @@ paths:
           description: |
             Optional idempotency key header. When present and non-blank, takes precedence over
             `idempotencyKey` in the request body. At least one of the header or body field must
-            be provided. Replays with the same key and payment ID return the original refund
-            result without double-crediting.
+            be provided. Replays with the same key, payment ID, and normalized `reason` return the
+            original refund result without double-crediting; mismatched payloads return `409 Conflict`.
           schema:
             type: string
             maxLength: 128

@@ -86,12 +86,12 @@ class RefundRepository(
         requestId: String?,
     ): RefundOutcome = try {
         executeRefund(paymentId, key, reason, actor, requestId)
-            ?: transaction { resolveNonRefundableOutcome(paymentId, key) }
+            ?: transaction { resolveNonRefundableOutcome(paymentId, key, reason) }
     } catch (ex: ClearingBalanceException) {
         RefundOutcome.Conflict(ex.message ?: "Insufficient merchant clearing balance for refund")
     } catch (ex: Throwable) {
         if (isUniqueConstraintViolation(ex)) {
-            transaction { findExistingRefund(key, paymentId) }
+            transaction { findExistingRefund(key, paymentId, reason) }
                 ?: RefundOutcome.Conflict("Concurrent refund conflict for idempotency key '$key'")
         } else {
             throw ex
@@ -105,7 +105,7 @@ class RefundRepository(
         actor: String,
         requestId: String?,
     ): RefundOutcome? = transaction {
-        findExistingRefund(key, paymentId)?.let { return@transaction it }
+        findExistingRefund(key, paymentId, reason)?.let { return@transaction it }
 
         val transitioned = TransactionsTable.update({
             (TransactionsTable.id eq paymentId) and
@@ -140,13 +140,14 @@ class RefundRepository(
         RefundOutcome.Refunded(result = result, replayed = false)
     }
 
-    private fun findExistingRefund(key: String, paymentId: UUID): RefundOutcome? {
+    private fun findExistingRefund(key: String, paymentId: UUID, reason: String?): RefundOutcome? {
         val entry = JournalEntriesTable.selectAll()
             .where { JournalEntriesTable.idempotencyKey eq key }
             .firstOrNull() ?: return null
 
         val matchesRefund = entry[JournalEntriesTable.entryType] == JournalEntryType.REFUND.name &&
-            entry[JournalEntriesTable.transactionId] == paymentId
+            entry[JournalEntriesTable.transactionId] == paymentId &&
+            entry[JournalEntriesTable.description] == refundDescription(paymentId, reason)
         if (!matchesRefund) {
             return RefundOutcome.Conflict("Idempotency key '$key' already used for a different ledger entry")
         }
@@ -170,7 +171,7 @@ class RefundRepository(
         return RefundOutcome.Refunded(result = result, replayed = true)
     }
 
-    private fun resolveNonRefundableOutcome(paymentId: UUID, key: String): RefundOutcome {
+    private fun resolveNonRefundableOutcome(paymentId: UUID, key: String, reason: String?): RefundOutcome {
         val payment = TransactionsTable.selectAll()
             .where { TransactionsTable.id eq paymentId }
             .firstOrNull() ?: return RefundOutcome.NotFound
@@ -181,7 +182,7 @@ class RefundRepository(
         }
         val status = payment[TransactionsTable.status]
         if (status == STATUS_REFUNDED) {
-            findExistingRefund(key, paymentId)?.let { return it }
+            findExistingRefund(key, paymentId, reason)?.let { return it }
             return RefundOutcome.Conflict("Payment has already been refunded")
         }
         return RefundOutcome.Conflict("Payment status '$status' is not refundable")
@@ -221,11 +222,7 @@ class RefundRepository(
         reason: String?,
         now: OffsetDateTime,
     ): UUID {
-        val description = if (reason != null) {
-            "Refund for payment $paymentId: $reason"
-        } else {
-            "Refund for payment $paymentId"
-        }
+        val description = refundDescription(paymentId, reason)
         return ledger.recordEntryInTransaction(
             JournalEntryDraft(
                 transactionId = paymentId,
@@ -284,6 +281,9 @@ class RefundRepository(
             it[AuditEventsTable.createdAt] = now
         }
     }
+
+    private fun refundDescription(paymentId: UUID, reason: String?): String =
+        if (reason != null) "Refund for payment $paymentId: $reason" else "Refund for payment $paymentId"
 
     private fun resolveKey(headerKey: String?, request: RefundRequestDto?): String? =
         headerKey?.trim()?.takeIf { it.isNotEmpty() }

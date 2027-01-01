@@ -92,12 +92,12 @@ Room and `BundledSQLiteDriver` are isolated into the shared `roomMain` hierarchy
 
 | Module | Command | Tests | Notes |
 | --- | --- | --- | --- |
-| `backend/` | `./gradlew :backend:test` | **126** tests (24 suites) | JUnit 5 + MockK + Testcontainers: 123 run zero-Docker (117 H2 + 6 MockK) + 2 env-gated live tests (`FlywayMigrationTest` PG 16, `RedisResponseCacheTest` Redis 7) + 1 Docker-gated Testcontainers test (`TestcontainersPostgresIntegrationTest` — all 126 run in `backend-postgres` CI) |
+| `backend/` | `./gradlew :backend:test` | **130** tests (24 suites) | JUnit 5 + MockK + Testcontainers: 127 run zero-Docker (121 H2 + 6 MockK) + 2 env-gated live tests (`FlywayMigrationTest` PG 16, `RedisResponseCacheTest` Redis 7) + 1 Docker-gated Testcontainers test (`TestcontainersPostgresIntegrationTest` — all 130 run in `backend-postgres` CI) |
 | `shared/` | `./gradlew :shared:desktopTest` | **31** tests (4 suites) | 29 in `commonTest` (`OfflinePaymentQueueTest`, `PaymentRepositoryImplTest`, `HomeViewModelTest`) + 2 in `desktopTest` (`RoomMigrationAndPersistenceTest`) |
 | `admin/` | `cd admin && npm test` | **32** tests (12 suites) | `AdminApiKeyStore`, URL/header builders, `OutboxController`, `RefundController`, `BffController`, audit/error helpers |
 | Contracts | `python3 scripts/check_contracts.py` | **17** routes | Enforces parity across `Routes.kt`, `openapi.yaml`, `public-api-contract.md`, `architecture.md`, and `k6_ledger.js` |
 
-**Total:** **189** automated tests across **40** suites (**126** backend + **31** shared + **32** admin) and **17** contract-checked REST routes.
+**Total:** **193** automated tests across **40** suites (**130** backend + **31** shared + **32** admin) and **17** contract-checked REST routes.
 
 ## Stack
 
@@ -214,7 +214,7 @@ See [SECURITY.md](./SECURITY.md) for the full security policy and vulnerability 
 
 - **Double-entry journal + cached wallet balance:** Each `pay` debits the customer account and credits `merchant-clearing` (`00000000-0000-0000-0000-000000000002`), updating the customer's cached balance conditionally and incrementing the clearing balance with strict lock ordering (`customer -> clearing`) to prevent deadlocks. Each `credit`/adjustment posts `DEBIT treasury` (`00000000-0000-0000-0000-000000000001`) / `CREDIT account`; the treasury position lives authoritatively in `ledger_lines`.
 - **Transactional Outbox vs. dual-write:** `PaymentRepository.pay` commits balance update, transaction row, double-entry journal, and `outbox_events` row (`payment.completed`) atomically. Dual-writing directly to webhooks inside the HTTP handler risks phantom events on rollback or lost events on timeouts.
-- **`Idempotency-Key` semantics:** Resolved from the non-blank `Idempotency-Key` header (falling back to body `idempotencyKey`). Replays must match `(accountId, amountCents, type)` or return `409 Conflict`. Concurrent `23505` races roll back cleanly and re-read the winning transaction.
+- **`Idempotency-Key` semantics:** Resolved from the non-blank `Idempotency-Key` header (falling back to body `idempotencyKey`). Payment replays must match `(accountId, amountCents, type, counterparty)` and refund replays must match `(paymentId, reason)` or return `409 Conflict`. Concurrent `23505` races roll back cleanly and re-read the winning transaction.
 - **HMAC-SHA256 webhooks & Dead-Letter Queue (DLQ):** `HmacSigner` signs webhook payloads as `sha256=<hex>` and verifies with constant-time `MessageDigest.isEqual`. `WebhookDispatcher` claims rows via `claimPending` (`FOR UPDATE SKIP LOCKED` on PostgreSQL + lease window), applies deterministic exponential backoff via `RetryPolicy` (`min(maxDelayMs, baseDelayMs * 2^(attempt - 1))`), and transitions exhausted rows to `DEAD_LETTER`.
 - **Offline-first KMP store-and-forward queue:** `OfflinePaymentQueue` in `shared/src/commonMain` is wired into `PaymentRepositoryImpl` and `HomeViewModel`, using pure Kotlin (`kotlinx.serialization` + `kotlinx.datetime`) across Android, Desktop, and Wasm with FIFO ordering, `idempotencyKey` deduplication, exponential backoff, DLQ with manual recovery actions (`Retry DLQ` / `Clear DLQ`, plus per-key discard), and `exportJson()`/`importJson()` snapshots persisted to Room (`offline_queue_snapshots`, `MIGRATION_1_2`) on Android/Desktop and `MemoryLocalStore` on Wasm. Network errors, `5xx`, and `429 Too Many Requests` are treated as transient retryable failures (preserving the original `idempotencyKey` and safely parsing optional `Retry-After` seconds).
 - **API contract tracking:** Formal REST spec in [docs/openapi.yaml](./docs/openapi.yaml) plus cross-layer contract notes in [docs/public-api-contract.md](./docs/public-api-contract.md), verified across `17` routes by `scripts/check_contracts.py`.

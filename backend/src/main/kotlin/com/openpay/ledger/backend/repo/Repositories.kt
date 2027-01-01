@@ -122,6 +122,14 @@ class PaymentRepository(
 ) {
     private data class IdempotentResult(val dto: PaymentResultDto, val replayed: Boolean)
 
+    private data class IdempotencySpec(
+        val key: String,
+        val accountId: UUID,
+        val amountCents: Long,
+        val expectedType: String,
+        val counterparty: String,
+    )
+
     private companion object {
         const val INSUFFICIENT_FUNDS = "Insufficient funds"
         const val UNIQUE_VIOLATION_SQL_STATE = "23505"
@@ -157,9 +165,10 @@ class PaymentRepository(
             throw ex
         }
 
+        val spec = IdempotencySpec(key, accountId, request.amountCents, TYPE_DEBIT, request.counterparty)
         return try {
-            val outcome = runIdempotent(key, accountId, request.amountCents, TYPE_DEBIT) {
-                executePayment(accountId, request, key, requestId)
+            val outcome = runIdempotent(spec) {
+                executePayment(spec, request, requestId)
             }
             metrics?.recordPaymentOutcome(
                 if (outcome.replayed) PaymentOutcome.IDEMPOTENT else PaymentOutcome.ACCEPTED,
@@ -196,8 +205,9 @@ class PaymentRepository(
         require(idempotencyKey.isNotBlank()) { "idempotencyKey must not be blank" }
         require(entryType != JournalEntryType.PAYMENT) { "credit requires CREDIT or ADJUSTMENT entryType" }
 
-        val outcome = runIdempotent(idempotencyKey, accountId, amountCents, TYPE_CREDIT) {
-            executeCredit(accountId, amountCents, idempotencyKey, reason, entryType)
+        val spec = IdempotencySpec(idempotencyKey, accountId, amountCents, TYPE_CREDIT, reason)
+        val outcome = runIdempotent(spec) {
+            executeCredit(spec, entryType)
         }
         if (!outcome.replayed) {
             metrics?.recordCredit()
@@ -206,52 +216,45 @@ class PaymentRepository(
     }
 
     private fun runIdempotent(
-        key: String,
-        accountId: UUID,
-        amountCents: Long,
-        expectedType: String,
+        spec: IdempotencySpec,
         action: () -> IdempotentResult,
     ): IdempotentResult = try {
         action()
     } catch (ex: Throwable) {
         if (isUniqueConstraintViolation(ex) || ex.message == INSUFFICIENT_FUNDS) {
-            transaction { findExistingTransaction(key, accountId, amountCents, expectedType) }
+            transaction { findExistingTransaction(spec) }
                 ?.let { return IdempotentResult(it, replayed = true) }
         }
         throw ex
     }
 
     private fun executePayment(
-        accountId: UUID,
+        spec: IdempotencySpec,
         request: PaymentRequestDto,
-        key: String,
         requestId: String?,
     ): IdempotentResult = transaction {
-        findExistingTransaction(key, accountId, request.amountCents, TYPE_DEBIT)
+        findExistingTransaction(spec)
             ?.let { return@transaction IdempotentResult(it, replayed = true) }
 
         val now = OffsetDateTime.now()
-        val (newBalance, currency) = debitAccount(accountId, request.amountCents, now)
-        val txId = insertTransaction(accountId, TYPE_DEBIT, request.amountCents, request.counterparty, key, now)
-        recordClearingCredit(accountId, txId, request, key, currency, now)
-        enqueuePaymentOutbox(txId, request, key, newBalance, now, requestId)
+        val (newBalance, currency) = debitAccount(spec.accountId, spec.amountCents, now)
+        val txId = insertTransaction(spec.accountId, TYPE_DEBIT, spec.amountCents, spec.counterparty, spec.key, now)
+        recordClearingCredit(spec.accountId, txId, request, spec.key, currency, now)
+        enqueuePaymentOutbox(txId, request, spec.key, newBalance, now, requestId)
 
         IdempotentResult(PaymentResultDto(transactionId = txId.toString(), newBalanceCents = newBalance), replayed = false)
     }
 
     private fun executeCredit(
-        accountId: UUID,
-        amountCents: Long,
-        key: String,
-        reason: String,
+        spec: IdempotencySpec,
         entryType: JournalEntryType,
     ): IdempotentResult = transaction {
-        findExistingTransaction(key, accountId, amountCents, TYPE_CREDIT)
+        findExistingTransaction(spec)
             ?.let { return@transaction IdempotentResult(it, replayed = true) }
 
         val now = OffsetDateTime.now()
-        val (newBalance, currency) = creditAccount(accountId, amountCents, now)
-        val txId = insertTransaction(accountId, TYPE_CREDIT, amountCents, reason, key, now)
+        val (newBalance, currency) = creditAccount(spec.accountId, spec.amountCents, now)
+        val txId = insertTransaction(spec.accountId, TYPE_CREDIT, spec.amountCents, spec.counterparty, spec.key, now)
         ledger.ensureSystemAccountInTransaction(
             accountId = SystemAccounts.TREASURY_ID,
             ownerName = SystemAccounts.TREASURY_NAME,
@@ -262,12 +265,12 @@ class PaymentRepository(
         ledger.recordEntryInTransaction(
             JournalEntryDraft(
                 transactionId = txId,
-                idempotencyKey = key,
+                idempotencyKey = spec.key,
                 entryType = entryType,
-                description = reason,
+                description = spec.counterparty,
                 lines = listOf(
-                    LedgerLineSpec(SystemAccounts.TREASURY_ID, LedgerDirection.DEBIT, amountCents),
-                    LedgerLineSpec(accountId, LedgerDirection.CREDIT, amountCents),
+                    LedgerLineSpec(SystemAccounts.TREASURY_ID, LedgerDirection.DEBIT, spec.amountCents),
+                    LedgerLineSpec(spec.accountId, LedgerDirection.CREDIT, spec.amountCents),
                 ),
             ),
             now = now,
@@ -306,26 +309,22 @@ class PaymentRepository(
         )
     }
 
-    private fun findExistingTransaction(
-        key: String,
-        accountId: UUID,
-        amountCents: Long,
-        expectedType: String,
-    ): PaymentResultDto? {
+    private fun findExistingTransaction(spec: IdempotencySpec): PaymentResultDto? {
         val existing = TransactionsTable
             .selectAll()
-            .where { TransactionsTable.idempotencyKey eq key }
+            .where { TransactionsTable.idempotencyKey eq spec.key }
             .firstOrNull() ?: return null
-        val matches = existing[TransactionsTable.accountId] == accountId &&
-            existing[TransactionsTable.amount] == amountCents &&
-            existing[TransactionsTable.type] == expectedType
+        val matches = existing[TransactionsTable.accountId] == spec.accountId &&
+            existing[TransactionsTable.amount] == spec.amountCents &&
+            existing[TransactionsTable.type] == spec.expectedType &&
+            existing[TransactionsTable.counterparty] == spec.counterparty
         if (!matches) {
             throw IdempotencyConflictException(
-                "Idempotency key '$key' already used with different payment parameters",
+                "Idempotency key '${spec.key}' already used with different payment parameters",
             )
         }
         val balance = AccountsTable.selectAll()
-            .where { AccountsTable.id eq accountId }
+            .where { AccountsTable.id eq spec.accountId }
             .first()[AccountsTable.balance]
         return PaymentResultDto(
             transactionId = existing[TransactionsTable.id].toString(),
