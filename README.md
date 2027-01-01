@@ -14,8 +14,8 @@ Real screenshots captured against the live Ktor backend (H2 mode, ephemeral demo
 ![OpenPay Admin full overview: admin session, balanced reconciliation, refunded payment lookup, unclipped outbox DLQ table with Replay action, BFF Account Overview (X-Cache: HIT, COMPLETE), accounts, and audit log](./docs/assets/admin-overview.png)
 *Full Angular Admin overview running against the local Ktor API (`BALANCED` reconciliation across 4 checked accounts, `REFUNDED` payment lookup, `PENDING`/`FAILED`/`SENT`/`DEAD_LETTER` outbox rows with unclipped `Replay`, live **BFF Account Overview** with `X-Cache: HIT` and `COMPLETE` after an initial `MISS`, active and blocked fictional accounts, and sanitized audit trail).*
 
-![OpenPay Admin payment lookup, compensating refund state, and outbox DLQ table with unclipped Replay button](./docs/assets/admin-refund-and-outbox.png)
-*Close-up of the Payment Lookup & Refund panel (`REFUNDED` status preventing double-refunds) and the Outbox & DLQ inspection table with compact timestamps and unclipped `Replay` button under `Action`.*
+![OpenPay Admin payment lookup, compensating refund state, and outbox DLQ table with unclipped Replay button and offset pagination bar](./docs/assets/admin-refund-and-outbox.png)
+*Close-up of the Payment Lookup & Refund panel (`REFUNDED` status preventing double-refunds) and the Outbox & DLQ inspection table with compact timestamps, unclipped `Replay` button under `Action`, and the bounded offset pagination bar (`Showing 1–6`, `Previous` / `Next`).*
 
 ## Architecture
 
