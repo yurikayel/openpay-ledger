@@ -117,25 +117,10 @@ class RedisResponseCacheTest {
 
     @Test
     fun unreachableRedisPortFailsOpenWithoutCrashingBffEndpoint() = testApplication {
-        TestDatabase.connectAndReset(
-            "openpay_redis_failopen",
-            AccountsTable,
-            TransactionsTable,
-            AuditEventsTable,
-            OutboxEventsTable,
-            JournalEntriesTable,
-            LedgerLinesTable,
-        )
-        val accountId = insertAccount("Redis Fallback Holder", initialBalance = 4_200L)
-        val closedPort = findUnusedLocalPort()
+        val accountId = resetFailOpenDbAndInsertAccount()
         val metrics = LedgerMetrics()
-        val cache = RedisResponseCache.fromUrl(
-            redisUrl = "redis://127.0.0.1:$closedPort",
-            metrics = metrics,
-            commandTimeoutMs = 200L,
-            connectRetryBackoffMs = 5_000L,
-        )
         val outbox = OutboxRepository()
+        val cache = createUnreachableRedisCache(metrics)
         val bff = AccountOverviewBff.create(
             accounts = AccountRepository(),
             statements = StatementRepository(),
@@ -170,6 +155,27 @@ class RedisResponseCacheTest {
             cache.close()
         }
     }
+
+    private fun resetFailOpenDbAndInsertAccount(): UUID {
+        TestDatabase.connectAndReset(
+            "openpay_redis_failopen",
+            AccountsTable,
+            TransactionsTable,
+            AuditEventsTable,
+            OutboxEventsTable,
+            JournalEntriesTable,
+            LedgerLinesTable,
+        )
+        return insertAccount("Redis Fallback Holder", initialBalance = 4_200L)
+    }
+
+    private fun createUnreachableRedisCache(metrics: LedgerMetrics): RedisResponseCache =
+        RedisResponseCache.fromUrl(
+            redisUrl = "redis://127.0.0.1:${findUnusedLocalPort()}",
+            metrics = metrics,
+            commandTimeoutMs = 200L,
+            connectRetryBackoffMs = 5_000L,
+        )
 
     @Test
     fun parseRedisUriRejectsInvalidInputWithoutLeakingCredentials() {

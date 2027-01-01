@@ -110,35 +110,16 @@ class PaymentLookupAndRefundWebhookTest {
     @Test
     fun lookupPaymentReturnsSummaryWithoutInternalFieldsAndValidatesAuthAndErrors() = testApplication {
         val paymentId = fundAndPay(10_000L, 2_750L, "secret-idem-key-xyz")
-        val metrics = LedgerMetrics()
         application {
             module(
                 outboxWorkerConfig = OutboxWorkerConfig(enabled = false),
                 outboxRepository = outbox,
-                metrics = metrics,
+                metrics = LedgerMetrics(),
                 adminAuthConfig = adminConfig,
             )
         }
 
-        assertEquals(HttpStatusCode.Unauthorized, client.get("/api/v1/payments/$paymentId").status)
-        assertEquals(
-            HttpStatusCode.Forbidden,
-            client.get("/api/v1/payments/$paymentId") {
-                header(AdminAuth.HEADER_ADMIN_API_KEY, "wrong-key")
-            }.status,
-        )
-        assertEquals(
-            HttpStatusCode.BadRequest,
-            client.get("/api/v1/payments/not-a-uuid") {
-                header(AdminAuth.HEADER_ADMIN_API_KEY, adminKey)
-            }.status,
-        )
-        assertEquals(
-            HttpStatusCode.NotFound,
-            client.get("/api/v1/payments/${UUID.randomUUID()}") {
-                header(AdminAuth.HEADER_ADMIN_API_KEY, adminKey)
-            }.status,
-        )
+        assertLookupAuthAndInputErrors(paymentId)
 
         val completedResp = client.get("/api/v1/payments/$paymentId") {
             header(AdminAuth.HEADER_ADMIN_API_KEY, adminKey)
@@ -147,18 +128,9 @@ class PaymentLookupAndRefundWebhookTest {
         val rawBody = completedResp.bodyAsText()
         assertFalse(rawBody.contains("idempotencyKey"), "Summary must not expose idempotencyKey: $rawBody")
         assertFalse(rawBody.contains("secret-idem-key-xyz"), "Summary must not leak key value: $rawBody")
+        assertPaymentSummary(json.decodeFromString(PaymentSummaryDto.serializer(), rawBody), paymentId, "COMPLETED")
 
-        val summary = json.decodeFromString(PaymentSummaryDto.serializer(), rawBody)
-        assertEquals(paymentId.toString(), summary.id)
-        assertEquals(accountId.toString(), summary.accountId)
-        assertEquals("DEBIT", summary.type)
-        assertEquals(2_750L, summary.amountCents)
-        assertEquals("COMPLETED", summary.status)
-        assertEquals("Merchant", summary.counterparty)
-        assertTrue(summary.createdAt.isNotBlank())
-
-        val outcome = refunds.refund(paymentId, "lookup-refund-1", null, actor = "admin:api-key:ops")
-        assertTrue(outcome is RefundOutcome.Refunded)
+        assertTrue(refunds.refund(paymentId, "lookup-refund-1", null, actor = "admin:api-key:ops") is RefundOutcome.Refunded)
 
         val refundedResp = client.get("/api/v1/payments/$paymentId") {
             header(AdminAuth.HEADER_ADMIN_API_KEY, adminKey)
@@ -189,44 +161,11 @@ class PaymentLookupAndRefundWebhookTest {
         assertEquals("PAYMENT_REFUNDED", refundEvent.eventType)
 
         val delivered = CountDownLatch(1)
-        val capturedMethod = AtomicReference<HttpMethod?>()
-        val capturedSignature = AtomicReference("")
-        val capturedEventId = AtomicReference("")
-        val capturedEventType = AtomicReference("")
-        val capturedBody = AtomicReference("")
-
-        val mockEngine = MockEngine { request ->
-            capturedMethod.set(request.method)
-            capturedSignature.set(request.headers[KtorWebhookTransport.HEADER_SIGNATURE].orEmpty())
-            capturedEventId.set(request.headers[KtorWebhookTransport.HEADER_EVENT_ID].orEmpty())
-            capturedEventType.set(request.headers[KtorWebhookTransport.HEADER_EVENT_TYPE].orEmpty())
-            capturedBody.set((request.body as TextContent).text)
-            delivered.countDown()
-            respond(
-                content = "accepted",
-                status = HttpStatusCode.OK,
-                headers = headersOf(HttpHeaders.ContentType, ContentType.Text.Plain.toString()),
-            )
-        }
-
-        val transport = KtorWebhookTransport(
-            targetUrl = "https://webhook.example.test/openpay-refund",
-            httpClient = HttpClient(mockEngine),
-            ownsClient = true,
-        )
-        val dispatcher = WebhookDispatcher(
-            outbox = outbox,
-            transport = transport,
-            signingSecret = secret,
-        )
+        val capture = WebhookCapture()
+        val transport = createCapturingTransport(delivered, capture)
+        val dispatcher = WebhookDispatcher(outbox = outbox, transport = transport, signingSecret = secret)
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-        val worker = OutboxWorker(
-            dispatcher = dispatcher,
-            pollIntervalMs = 25L,
-            batchSize = 10,
-            onClose = { transport.close() },
-        )
-
+        val worker = OutboxWorker(dispatcher = dispatcher, pollIntervalMs = 25L, batchSize = 10, onClose = { transport.close() })
         try {
             worker.start(scope)
             assertTrue(delivered.await(5, TimeUnit.SECONDS), "Expected OutboxWorker to deliver PAYMENT_REFUNDED")
@@ -236,18 +175,86 @@ class PaymentLookupAndRefundWebhookTest {
             scope.cancel()
         }
 
-        assertEquals(HttpMethod.Post, capturedMethod.get())
-        assertEquals(refundEvent.id, capturedEventId.get())
-        assertEquals("PAYMENT_REFUNDED", capturedEventType.get())
+        assertRefundWebhookDelivery(refundEvent, paymentId, requestId, capture, secret)
+    }
 
-        val body = capturedBody.get()
-        val sig = capturedSignature.get()
+    private suspend fun io.ktor.server.testing.ApplicationTestBuilder.assertLookupAuthAndInputErrors(paymentId: UUID) {
+        assertEquals(HttpStatusCode.Unauthorized, client.get("/api/v1/payments/$paymentId").status)
+        assertEquals(
+            HttpStatusCode.Forbidden,
+            client.get("/api/v1/payments/$paymentId") {
+                header(AdminAuth.HEADER_ADMIN_API_KEY, "wrong-key")
+            }.status,
+        )
+        assertEquals(
+            HttpStatusCode.BadRequest,
+            client.get("/api/v1/payments/not-a-uuid") {
+                header(AdminAuth.HEADER_ADMIN_API_KEY, adminKey)
+            }.status,
+        )
+        assertEquals(
+            HttpStatusCode.NotFound,
+            client.get("/api/v1/payments/${UUID.randomUUID()}") {
+                header(AdminAuth.HEADER_ADMIN_API_KEY, adminKey)
+            }.status,
+        )
+    }
+
+    private fun assertPaymentSummary(summary: PaymentSummaryDto, paymentId: UUID, expectedStatus: String) {
+        assertEquals(paymentId.toString(), summary.id)
+        assertEquals(accountId.toString(), summary.accountId)
+        assertEquals("DEBIT", summary.type)
+        assertEquals(2_750L, summary.amountCents)
+        assertEquals(expectedStatus, summary.status)
+        assertEquals("Merchant", summary.counterparty)
+        assertTrue(summary.createdAt.isNotBlank())
+    }
+
+    private class WebhookCapture {
+        val method = AtomicReference<HttpMethod?>()
+        val signature = AtomicReference("")
+        val eventId = AtomicReference("")
+        val eventType = AtomicReference("")
+        val body = AtomicReference("")
+    }
+
+    private fun createCapturingTransport(delivered: CountDownLatch, capture: WebhookCapture): KtorWebhookTransport {
+        val mockEngine = MockEngine { request ->
+            capture.method.set(request.method)
+            capture.signature.set(request.headers[KtorWebhookTransport.HEADER_SIGNATURE].orEmpty())
+            capture.eventId.set(request.headers[KtorWebhookTransport.HEADER_EVENT_ID].orEmpty())
+            capture.eventType.set(request.headers[KtorWebhookTransport.HEADER_EVENT_TYPE].orEmpty())
+            capture.body.set((request.body as TextContent).text)
+            delivered.countDown()
+            respond(
+                content = "accepted",
+                status = HttpStatusCode.OK,
+                headers = headersOf(HttpHeaders.ContentType, ContentType.Text.Plain.toString()),
+            )
+        }
+        return KtorWebhookTransport(
+            targetUrl = "https://webhook.example.test/openpay-refund",
+            httpClient = HttpClient(mockEngine),
+            ownsClient = true,
+        )
+    }
+
+    private fun assertRefundWebhookDelivery(
+        refundEvent: com.openpay.ledger.backend.model.OutboxEventDto,
+        paymentId: UUID,
+        requestId: String,
+        capture: WebhookCapture,
+        secret: String,
+    ) {
+        assertEquals(HttpMethod.Post, capture.method.get())
+        assertEquals(refundEvent.id, capture.eventId.get())
+        assertEquals("PAYMENT_REFUNDED", capture.eventType.get())
+
+        val body = capture.body.get()
+        val sig = capture.signature.get()
         assertEquals(refundEvent.payload, body)
         assertTrue(HmacSigner.verify(body, secret, sig), "HMAC signature must verify exact JSON body")
-        assertFalse(
-            HmacSigner.verify(body.replace("3200", "9999"), secret, sig),
-            "Tampered JSON body must fail HMAC signature verification",
-        )
+        assertFalse(HmacSigner.verify(body.replace("3200", "9999"), secret, sig), "Tampered JSON body must fail HMAC")
 
         val payload = json.decodeFromString(PaymentRefundedPayload.serializer(), body)
         assertEquals(paymentId.toString(), payload.paymentId)

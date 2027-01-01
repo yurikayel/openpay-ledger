@@ -35,11 +35,12 @@ jobs:
         with:
           node-version: '20'
 
-      - name: Verify OpenAPI, k6 contracts, and observability assets
+      - name: Verify OpenAPI, k6 contracts, observability, and hardening limits
         run: |
           python3 -c "import yaml" 2>/dev/null || python3 -m pip install --quiet pyyaml
           python3 scripts/check_contracts.py
           python3 scripts/check_observability.py
+          python3 scripts/check_hardening.py
           node --check loadtest/k6_ledger.js
 
       - name: Build and test admin

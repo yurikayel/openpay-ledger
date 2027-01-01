@@ -40,6 +40,13 @@ class FlywayMigrationTest {
             LedgerLinesTable,
         )
 
+        assertFlywayVersionsAndSystemAccounts()
+        val accountId = insertTriggerTestAccount()
+        val entryId = recordImmutabilityCheckEntries(accountId)
+        assertAppendOnlyTriggersBlockMutation(entryId)
+    }
+
+    private fun assertFlywayVersionsAndSystemAccounts() {
         val appliedVersions = transaction {
             exec("SELECT version FROM flyway_schema_history WHERE success = true ORDER BY installed_rank") { rs ->
                 buildList {
@@ -63,7 +70,9 @@ class FlywayMigrationTest {
                 .toSet()
         }
         assertEquals(setOf(SystemAccounts.TREASURY_ID, SystemAccounts.MERCHANT_CLEARING_ID), seededIds)
+    }
 
+    private fun insertTriggerTestAccount(): UUID {
         val accountId = UUID.randomUUID()
         transaction {
             AccountsTable.insert {
@@ -77,7 +86,10 @@ class FlywayMigrationTest {
                 it[updatedAt] = OffsetDateTime.now()
             }
         }
+        return accountId
+    }
 
+    private fun recordImmutabilityCheckEntries(accountId: UUID): UUID {
         val entryId = LedgerRepository().recordEntry(
             JournalEntryDraft(
                 transactionId = null,
@@ -90,7 +102,6 @@ class FlywayMigrationTest {
                 ),
             ),
         )
-
         // Verify V3 check constraints allow REFUNDED status and REFUND journal entry type.
         val refundTxId = UUID.randomUUID()
         transaction {
@@ -117,7 +128,10 @@ class FlywayMigrationTest {
                 ),
             ),
         )
+        return entryId
+    }
 
+    private fun assertAppendOnlyTriggersBlockMutation(entryId: UUID) {
         val updateLineError = assertFailsWith<Exception> {
             transaction {
                 exec("UPDATE ledger_lines SET amount_cents = 999 WHERE journal_entry_id = '$entryId'")
