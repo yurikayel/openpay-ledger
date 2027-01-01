@@ -112,33 +112,18 @@ object AdminAuth {
         clock: () -> Long = JwtAuth::defaultClock,
         jwksCache: JwksKeyCache? = null,
     ): AdminAuthResult = when (config.mode) {
-        AdminAuthMode.FAIL_CLOSED -> AdminAuthResult.Rejected(
-            status = HttpStatusCode.ServiceUnavailable,
-            message = "Admin authentication is not configured",
-        )
-        AdminAuthMode.INSECURE_DEV -> AdminAuthResult.Authorized(
-            actor = formatActor(ACTOR_INSECURE_DEV, rawActorHeader),
-        )
-        AdminAuthMode.API_KEY -> evaluateApiKey(
-            expectedKey = config.normalizedApiKey.orEmpty(),
-            providedKey = providedKey,
-            rawActorHeader = rawActorHeader,
-        )
-        AdminAuthMode.JWT -> evaluateBearerJwt(
-            jwtConfig = config.jwt,
-            authorizationHeader = authorizationHeader,
-            clock = clock,
-            jwksCache = jwksCache,
-        )
-        AdminAuthMode.API_KEY_OR_JWT -> evaluateApiKeyOrJwt(
-            config = config,
-            providedKey = providedKey,
-            rawActorHeader = rawActorHeader,
-            authorizationHeader = authorizationHeader,
-            clock = clock,
-            jwksCache = jwksCache,
-        )
+        AdminAuthMode.FAIL_CLOSED -> failClosedRejection()
+        AdminAuthMode.INSECURE_DEV -> AdminAuthResult.Authorized(formatActor(ACTOR_INSECURE_DEV, rawActorHeader))
+        AdminAuthMode.API_KEY -> evaluateApiKey(config.normalizedApiKey.orEmpty(), providedKey, rawActorHeader)
+        AdminAuthMode.JWT -> evaluateBearerJwt(config.jwt, authorizationHeader, clock, jwksCache)
+        AdminAuthMode.API_KEY_OR_JWT ->
+            evaluateApiKeyOrJwt(config, providedKey, rawActorHeader, authorizationHeader, clock, jwksCache)
     }
+
+    private fun failClosedRejection(): AdminAuthResult.Rejected = AdminAuthResult.Rejected(
+        status = HttpStatusCode.ServiceUnavailable,
+        message = "Admin authentication is not configured",
+    )
 
     /**
      * Compares SHA-256 digests of expected and provided keys with [MessageDigest.isEqual]

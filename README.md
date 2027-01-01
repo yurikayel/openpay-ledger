@@ -92,12 +92,12 @@ Room and `BundledSQLiteDriver` are isolated into the shared `roomMain` hierarchy
 
 | Module | Command | Tests | Notes |
 | --- | --- | --- | --- |
-| `backend/` | `./gradlew :backend:test` | **130** tests (24 suites) | JUnit 5 + MockK + Testcontainers: 127 run zero-Docker (121 H2 + 6 MockK) + 2 env-gated live tests (`FlywayMigrationTest` PG 16, `RedisResponseCacheTest` Redis 7) + 1 Docker-gated Testcontainers test (`TestcontainersPostgresIntegrationTest` — all 130 run in `backend-postgres` CI) |
+| `backend/` | `./gradlew :backend:test` | **132** tests (25 suites) | JUnit 5 + MockK + Testcontainers: 129 run zero-Docker (123 H2 + 6 MockK) + 2 env-gated live tests (`FlywayMigrationTest` PG 16, `RedisResponseCacheTest` Redis 7) + 1 Docker-gated Testcontainers test (`TestcontainersPostgresIntegrationTest` — all 132 run in `backend-postgres` CI) |
 | `shared/` | `./gradlew :shared:desktopTest` | **31** tests (4 suites) | 29 in `commonTest` (`OfflinePaymentQueueTest`, `PaymentRepositoryImplTest`, `HomeViewModelTest`) + 2 in `desktopTest` (`RoomMigrationAndPersistenceTest`) |
 | `admin/` | `cd admin && npm test` | **32** tests (12 suites) | `AdminApiKeyStore`, URL/header builders, `OutboxController`, `RefundController`, `BffController`, audit/error helpers |
 | Contracts | `python3 scripts/check_contracts.py` | **17** routes | Enforces parity across `Routes.kt`, `openapi.yaml`, `public-api-contract.md`, `architecture.md`, and `k6_ledger.js` |
 
-**Total:** **193** automated tests across **40** suites (**130** backend + **31** shared + **32** admin) and **17** contract-checked REST routes.
+**Total:** **195** automated tests across **41** suites (**132** backend + **31** shared + **32** admin) and **17** contract-checked REST routes.
 
 ## Stack
 

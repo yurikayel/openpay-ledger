@@ -95,43 +95,75 @@ fun Application.module(
 ) {
     adminAuthConfig.logStartupPolicy(logger)
     rateLimiter.config.logStartupPolicy(logger)
-    val resolvedJwksCache = jwksCache ?: adminAuthConfig.jwt.normalizedJwksUrl?.let { url ->
+    val resolvedJwksCache = resolveJwksCache(adminAuthConfig, jwksCache)
+    val ledger = LedgerRepository()
+    val (bff, ownedCache) = resolveBffAndCache(ledger, outboxRepository, metrics, accountOverviewBff, redisUrl)
+    wireCacheLifecycle(ownedCache)
+    configureHttpPlugins(metrics, rateLimiter)
+    val payments = PaymentRepository(outbox = outboxRepository, ledger = ledger, metrics = metrics)
+    val refunds = RefundRepository(outbox = outboxRepository, ledger = ledger, metrics = metrics)
+    val auth = RouteAuthContext(adminAuthConfig, jwtClock, resolvedJwksCache)
+    configureRoutes(RouteDeps(dbHealthCheck, metrics, bff, ledger, outboxRepository, payments, refunds, auth))
+    wireOutboxWorker(outboxWorkerConfig, outboxRepository)
+}
+
+private data class RouteAuthContext(
+    val config: AdminAuthConfig,
+    val jwtClock: () -> Long,
+    val jwksCache: JwksKeyCache?,
+)
+
+private data class RouteDeps(
+    val dbHealthCheck: () -> Boolean,
+    val metrics: LedgerMetrics,
+    val bff: AccountOverviewBff,
+    val ledger: LedgerRepository,
+    val outbox: OutboxRepository,
+    val payments: PaymentRepository,
+    val refunds: RefundRepository,
+    val auth: RouteAuthContext,
+)
+
+private fun Application.configureRoutes(deps: RouteDeps) {
+    routing {
+        configureHealthRoutes(dbHealthCheck = deps.dbHealthCheck)
+        configureMetricsRoutes(metrics = deps.metrics)
+        configureBffRoutes(bff = deps.bff)
+        configureAccountRoutes(deps.auth.config, deps.auth.jwtClock, deps.auth.jwksCache)
+        configurePaymentRoutes(deps.payments, deps.refunds, deps.metrics, deps.auth.config, deps.auth.jwtClock, deps.auth.jwksCache)
+        configureAdminRoutes(deps.ledger, deps.outbox, deps.metrics, deps.auth.config, deps.auth.jwtClock, deps.auth.jwksCache)
+    }
+}
+
+private fun resolveJwksCache(config: AdminAuthConfig, provided: JwksKeyCache?): JwksKeyCache? =
+    provided ?: config.jwt.normalizedJwksUrl?.let { url ->
         JwksKeyCache(
             fetcher = HttpJwksFetcher(url),
-            cacheTtlSeconds = adminAuthConfig.jwt.jwksCacheTtlSeconds,
+            cacheTtlSeconds = config.jwt.jwksCacheTtlSeconds,
         )
     }
-    val ledger = LedgerRepository()
-    val (bff, ownedCache) = resolveBffAndCache(
-        ledger = ledger,
-        outbox = outboxRepository,
-        metrics = metrics,
-        providedBff = accountOverviewBff,
-        redisUrl = redisUrl,
-    )
+
+private fun Application.wireCacheLifecycle(ownedCache: AutoCloseable?) {
     if (ownedCache != null) {
         monitor.subscribe(ApplicationStopping) {
             ownedCache.close()
         }
     }
-    val payments = PaymentRepository(
-        outbox = outboxRepository,
-        ledger = ledger,
-        metrics = metrics,
-    )
-    val refunds = RefundRepository(
-        outbox = outboxRepository,
-        ledger = ledger,
-        metrics = metrics,
-    )
-    install(MicrometerMetrics) {
-        registry = metrics.registry
-    }
+}
+
+private fun Application.configureHttpPlugins(metrics: LedgerMetrics, rateLimiter: TokenBucketRateLimiter) {
+    install(MicrometerMetrics) { registry = metrics.registry }
     configureRequestCorrelationAndLogging()
     metrics.ensureRegistered()
     install(ContentNegotiation) {
         json(Json { ignoreUnknownKeys = true; isLenient = true })
     }
+    configureCors()
+    configureStatusPages()
+    installRateLimiter(limiter = rateLimiter, metrics = metrics)
+}
+
+private fun Application.configureCors() {
     install(CORS) {
         listOf(4200, 8080, 8081, 8082, 3000, 5173).forEach { port ->
             allowHost("localhost:$port", schemes = listOf("http"))
@@ -153,6 +185,9 @@ fun Application.module(
         allowMethod(HttpMethod.Patch)
         allowMethod(HttpMethod.Options)
     }
+}
+
+private fun Application.configureStatusPages() {
     install(StatusPages) {
         exception<IllegalArgumentException> { call, cause ->
             call.respond(HttpStatusCode.BadRequest, ApiError(cause.message ?: "Bad request"))
@@ -165,34 +200,6 @@ fun Application.module(
             call.respond(HttpStatusCode.InternalServerError, ApiError("Internal server error"))
         }
     }
-    installRateLimiter(limiter = rateLimiter, metrics = metrics)
-    routing {
-        configureHealthRoutes(dbHealthCheck = dbHealthCheck)
-        configureMetricsRoutes(metrics = metrics)
-        configureBffRoutes(bff = bff)
-        configureAccountRoutes(
-            adminAuthConfig = adminAuthConfig,
-            jwtClock = jwtClock,
-            jwksCache = resolvedJwksCache,
-        )
-        configurePaymentRoutes(
-            payments = payments,
-            refunds = refunds,
-            metrics = metrics,
-            adminAuthConfig = adminAuthConfig,
-            jwtClock = jwtClock,
-            jwksCache = resolvedJwksCache,
-        )
-        configureAdminRoutes(
-            ledger = ledger,
-            outbox = outboxRepository,
-            metrics = metrics,
-            adminAuthConfig = adminAuthConfig,
-            jwtClock = jwtClock,
-            jwksCache = resolvedJwksCache,
-        )
-    }
-    wireOutboxWorker(outboxWorkerConfig, outboxRepository)
 }
 
 private fun Application.configureRequestCorrelationAndLogging() {

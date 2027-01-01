@@ -59,69 +59,15 @@ class LedgerMetrics(
 
     @Synchronized
     fun ensureRegistered() {
-        if (paymentCounters == null) {
-            paymentCounters = PaymentOutcome.entries.associateWith { outcome ->
-                Counter.builder("openpay_payments_total")
-                    .description("Total payment attempts grouped by outcome")
-                    .tag("outcome", outcome.tagValue)
-                    .register(registry)
-            }
-        }
-        if (refundCounters == null) {
-            refundCounters = RefundOutcomeMetric.entries.associateWith { outcome ->
-                Counter.builder("openpay_refunds_total")
-                    .description("Total refund attempts grouped by status")
-                    .tag("status", outcome.tagValue)
-                    .register(registry)
-            }
-        }
-        if (bffRequestCounters == null) {
-            bffRequestCounters = buildMap {
-                for (cache in BffCacheOutcome.entries) {
-                    for (partial in listOf(false, true)) {
-                        put(
-                            cache to partial,
-                            Counter.builder("openpay_bff_requests_total")
-                                .description("Total BFF overview requests grouped by cache outcome and partial status")
-                                .tag("cache", cache.tagValue)
-                                .tag("partial", partial.toString())
-                                .register(registry),
-                        )
-                    }
-                }
-            }
-        }
-        if (bffDegradedSectionCounters == null) {
-            bffDegradedSectionCounters = BffSection.entries.associateWith { section ->
-                Counter.builder("openpay_bff_degraded_sections_total")
-                    .description("Total degraded non-critical sections in BFF overview responses")
-                    .tag("section", section.tagValue)
-                    .register(registry)
-            }
-        }
+        registerPaymentCounters()
+        registerRefundCounters()
+        registerBffRequestCounters()
+        registerBffDegradedSectionCounters()
         registerBffCacheErrorCounters()
         registerRateLimitCounter()
-        if (creditsCounter == null) {
-            creditsCounter = Counter.builder("openpay_credits_total")
-                .description("Total accepted account credit operations")
-                .register(registry)
-        }
-        if (outboxReplayedCounter == null) {
-            outboxReplayedCounter = Counter.builder("openpay_outbox_replayed_total")
-                .description("Total dead-letter outbox events manually replayed")
-                .register(registry)
-        }
-        if (!gaugesRegistered) {
-            // Bind gauges to `this` so providers remain strongly referenced while LedgerMetrics is alive.
-            Gauge.builder("openpay_outbox_pending", this) { m -> readGaugeSafely(m.outboxPendingProvider) }
-                .description("Current count of pending or retryable failed outbox events")
-                .register(registry)
-
-            Gauge.builder("openpay_outbox_dlq", this) { m -> readGaugeSafely(m.outboxDlqProvider) }
-                .description("Current count of dead-letter outbox events")
-                .register(registry)
-            gaugesRegistered = true
-        }
+        registerCreditsCounter()
+        registerOutboxReplayedCounter()
+        registerOutboxGauges()
     }
 
     fun recordPaymentOutcome(outcome: PaymentOutcome) {
@@ -164,11 +110,85 @@ class LedgerMetrics(
         rateLimitRejectedCounter!!.increment()
     }
 
+    private fun registerPaymentCounters() {
+        if (paymentCounters != null) return
+        paymentCounters = PaymentOutcome.entries.associateWith { outcome ->
+            Counter.builder("openpay_payments_total")
+                .description("Total payment attempts grouped by outcome")
+                .tag("outcome", outcome.tagValue)
+                .register(registry)
+        }
+    }
+
+    private fun registerRefundCounters() {
+        if (refundCounters != null) return
+        refundCounters = RefundOutcomeMetric.entries.associateWith { outcome ->
+            Counter.builder("openpay_refunds_total")
+                .description("Total refund attempts grouped by status")
+                .tag("status", outcome.tagValue)
+                .register(registry)
+        }
+    }
+
+    private fun registerBffRequestCounters() {
+        if (bffRequestCounters != null) return
+        bffRequestCounters = buildMap {
+            for (cache in BffCacheOutcome.entries) {
+                for (partial in listOf(false, true)) {
+                    put(
+                        cache to partial,
+                        Counter.builder("openpay_bff_requests_total")
+                            .description("Total BFF overview requests grouped by cache outcome and partial status")
+                            .tag("cache", cache.tagValue)
+                            .tag("partial", partial.toString())
+                            .register(registry),
+                    )
+                }
+            }
+        }
+    }
+
+    private fun registerBffDegradedSectionCounters() {
+        if (bffDegradedSectionCounters != null) return
+        bffDegradedSectionCounters = BffSection.entries.associateWith { section ->
+            Counter.builder("openpay_bff_degraded_sections_total")
+                .description("Total degraded non-critical sections in BFF overview responses")
+                .tag("section", section.tagValue)
+                .register(registry)
+        }
+    }
+
     private fun registerRateLimitCounter() {
         if (rateLimitRejectedCounter != null) return
         rateLimitRejectedCounter = Counter.builder("openpay_rate_limit_rejected_total")
             .description("Total API requests rejected by rate limiting (HTTP 429)")
             .register(registry)
+    }
+
+    private fun registerCreditsCounter() {
+        if (creditsCounter != null) return
+        creditsCounter = Counter.builder("openpay_credits_total")
+            .description("Total accepted account credit operations")
+            .register(registry)
+    }
+
+    private fun registerOutboxReplayedCounter() {
+        if (outboxReplayedCounter != null) return
+        outboxReplayedCounter = Counter.builder("openpay_outbox_replayed_total")
+            .description("Total dead-letter outbox events manually replayed")
+            .register(registry)
+    }
+
+    private fun registerOutboxGauges() {
+        if (gaugesRegistered) return
+        // Bind gauges to `this` so providers remain strongly referenced while LedgerMetrics is alive.
+        Gauge.builder("openpay_outbox_pending", this) { m -> readGaugeSafely(m.outboxPendingProvider) }
+            .description("Current count of pending or retryable failed outbox events")
+            .register(registry)
+        Gauge.builder("openpay_outbox_dlq", this) { m -> readGaugeSafely(m.outboxDlqProvider) }
+            .description("Current count of dead-letter outbox events")
+            .register(registry)
+        gaugesRegistered = true
     }
 
     private fun registerBffCacheErrorCounters() {
