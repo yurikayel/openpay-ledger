@@ -6,7 +6,6 @@ import com.openpay.ledger.backend.model.BlockAccountRequest
 import com.openpay.ledger.backend.model.HealthResponseDto
 import com.openpay.ledger.backend.model.LivenessResponseDto
 import com.openpay.ledger.backend.model.OutboxEventListDto
-import com.openpay.ledger.backend.model.OutboxEventStatus
 import com.openpay.ledger.backend.model.PaymentRequestDto
 import com.openpay.ledger.backend.model.RefundRequestDto
 import com.openpay.ledger.backend.observability.LedgerMetrics
@@ -49,25 +48,18 @@ private val defaultPayments = PaymentRepository(ledger = ledger)
 private val defaultRefunds = RefundRepository(ledger = ledger)
 private val audit = AuditRepository()
 private val PROMETHEUS_CONTENT_TYPE = ContentType.parse("text/plain; version=0.0.4; charset=utf-8")
+private val refundJson = Json { ignoreUnknownKeys = true; isLenient = true }
 
 fun checkDatabaseConnection(): Boolean = try {
-    transaction {
-        exec("SELECT 1") { rs -> rs.next() } ?: false
-    }
+    transaction { exec("SELECT 1") { rs -> rs.next() } ?: false }
 } catch (_: Throwable) {
     false
 }
 
 fun Route.configureHealthRoutes(dbHealthCheck: () -> Boolean = ::checkDatabaseConnection) {
-    get("/health") {
-        respondReadiness(call, dbHealthCheck)
-    }
-    get("/health/live") {
-        call.respond(HttpStatusCode.OK, LivenessResponseDto(status = "ok"))
-    }
-    get("/health/ready") {
-        respondReadiness(call, dbHealthCheck)
-    }
+    get("/health") { respondReadiness(call, dbHealthCheck) }
+    get("/health/live") { call.respond(HttpStatusCode.OK, LivenessResponseDto(status = "ok")) }
+    get("/health/ready") { respondReadiness(call, dbHealthCheck) }
 }
 
 private suspend fun respondReadiness(call: ApplicationCall, dbHealthCheck: () -> Boolean) {
@@ -83,68 +75,71 @@ fun Route.configureAccountRoutes(
     jwtClock: () -> Long = JwtAuth::defaultClock,
     jwksCache: JwksKeyCache? = null,
 ) {
-    get("/api/v1/accounts") {
-        call.respond(accounts.list())
-    }
-    get("/api/v1/accounts/{id}") {
-        val id = call.parameters["id"] ?: return@get call.respond(HttpStatusCode.BadRequest)
-        val account = accounts.get(UUID.fromString(id))
-            ?: return@get call.respond(HttpStatusCode.NotFound)
-        call.respond(account)
-    }
-    get("/api/v1/accounts/{id}/statement") {
-        val accountId = parseUuidOrNull(call.parameters["id"])
-            ?: return@get call.respond(HttpStatusCode.BadRequest, ApiError("Invalid account id"))
-        val limit = parseLimitParam(
-            values = call.request.queryParameters.getAll("limit"),
-            defaultLimit = StatementRepository.DEFAULT_LIST_LIMIT,
-            maxLimit = StatementRepository.MAX_LIST_LIMIT,
-        )
-        val offset = parseOffsetParam(call.request.queryParameters.getAll("offset"))
-        val items = statements.list(accountId, limit = limit, offset = offset)
-            ?: return@get call.respond(HttpStatusCode.NotFound, ApiError("Account not found"))
-        call.respond(HttpStatusCode.OK, items)
-    }
-    get("/api/v1/accounts/{id}/journal") {
-        val accountId = parseUuidOrNull(call.parameters["id"])
-            ?: return@get call.respond(HttpStatusCode.BadRequest, ApiError("Invalid account id"))
-        val limit = parseLimitParam(
-            values = call.request.queryParameters.getAll("limit"),
-            defaultLimit = LedgerRepository.DEFAULT_LIST_LIMIT,
-            maxLimit = LedgerRepository.MAX_LIST_LIMIT,
-        )
-        val offset = parseOffsetParam(call.request.queryParameters.getAll("offset"))
-        val journal = ledger.getAccountJournal(accountId, limit = limit, offset = offset)
-            ?: return@get call.respond(HttpStatusCode.NotFound, ApiError("Account not found"))
-        call.respond(HttpStatusCode.OK, journal)
-    }
+    get("/api/v1/accounts") { call.respond(accounts.list()) }
+    get("/api/v1/accounts/{id}") { handleGetAccount(call) }
+    get("/api/v1/accounts/{id}/statement") { handleGetStatement(call) }
+    get("/api/v1/accounts/{id}/journal") { handleGetJournal(call) }
     patch("/api/v1/accounts/{id}/status") {
         val actor = call.authorizeAdmin(adminAuthConfig, jwtClock, jwksCache) ?: return@patch
-        val id = call.parameters["id"] ?: return@patch call.respond(HttpStatusCode.BadRequest)
-        val body = call.receive<BlockAccountRequest>()
-        val updated = accounts.setBlocked(UUID.fromString(id), body.blocked, actor = actor)
-        if (!updated) return@patch call.respond(HttpStatusCode.NotFound, mapOf("error" to "Account not found"))
-        call.respond(HttpStatusCode.NoContent)
+        handleSetAccountStatus(call, actor)
     }
     get("/api/v1/audit") {
         call.authorizeAdmin(adminAuthConfig, jwtClock, jwksCache) ?: return@get
-        val limit = parseLimitParam(
-            values = call.request.queryParameters.getAll("limit"),
-            defaultLimit = AuditRepository.DEFAULT_LIST_LIMIT,
-            maxLimit = AuditRepository.MAX_LIST_LIMIT,
-        )
-        val actor = parseAuditFilterParam(
-            name = "actor",
-            values = call.request.queryParameters.getAll("actor"),
-            pattern = AUDIT_ACTOR_FILTER_PATTERN,
-        )
-        val action = parseAuditFilterParam(
-            name = "action",
-            values = call.request.queryParameters.getAll("action"),
-            pattern = AUDIT_ACTION_FILTER_PATTERN,
-        )
-        call.respond(HttpStatusCode.OK, audit.list(limit = limit, actor = actor, action = action))
+        handleListAudit(call)
     }
+}
+
+private suspend fun handleGetAccount(call: ApplicationCall) {
+    val id = call.parameters["id"] ?: return call.respond(HttpStatusCode.BadRequest)
+    val account = accounts.get(UUID.fromString(id)) ?: return call.respond(HttpStatusCode.NotFound)
+    call.respond(account)
+}
+
+private suspend fun handleGetStatement(call: ApplicationCall) {
+    val accountId = parseUuidOrNull(call.parameters["id"])
+        ?: return call.respond(HttpStatusCode.BadRequest, ApiError("Invalid account id"))
+    val limit = parseLimitParam(
+        values = call.request.queryParameters.getAll("limit"),
+        defaultLimit = StatementRepository.DEFAULT_LIST_LIMIT,
+        maxLimit = StatementRepository.MAX_LIST_LIMIT,
+    )
+    val offset = parseOffsetParam(call.request.queryParameters.getAll("offset"))
+    val items = statements.list(accountId, limit = limit, offset = offset)
+        ?: return call.respond(HttpStatusCode.NotFound, ApiError("Account not found"))
+    call.respond(HttpStatusCode.OK, items)
+}
+
+private suspend fun handleGetJournal(call: ApplicationCall) {
+    val accountId = parseUuidOrNull(call.parameters["id"])
+        ?: return call.respond(HttpStatusCode.BadRequest, ApiError("Invalid account id"))
+    val limit = parseLimitParam(
+        values = call.request.queryParameters.getAll("limit"),
+        defaultLimit = LedgerRepository.DEFAULT_LIST_LIMIT,
+        maxLimit = LedgerRepository.MAX_LIST_LIMIT,
+    )
+    val offset = parseOffsetParam(call.request.queryParameters.getAll("offset"))
+    val journal = ledger.getAccountJournal(accountId, limit = limit, offset = offset)
+        ?: return call.respond(HttpStatusCode.NotFound, ApiError("Account not found"))
+    call.respond(HttpStatusCode.OK, journal)
+}
+
+private suspend fun handleSetAccountStatus(call: ApplicationCall, actor: String) {
+    val id = call.parameters["id"] ?: return call.respond(HttpStatusCode.BadRequest)
+    val body = call.receive<BlockAccountRequest>()
+    val updated = accounts.setBlocked(UUID.fromString(id), body.blocked, actor = actor)
+    if (!updated) return call.respond(HttpStatusCode.NotFound, mapOf("error" to "Account not found"))
+    call.respond(HttpStatusCode.NoContent)
+}
+
+private suspend fun handleListAudit(call: ApplicationCall) {
+    val limit = parseLimitParam(
+        values = call.request.queryParameters.getAll("limit"),
+        defaultLimit = AuditRepository.DEFAULT_LIST_LIMIT,
+        maxLimit = AuditRepository.MAX_LIST_LIMIT,
+    )
+    val actor = parseAuditFilterParam("actor", call.request.queryParameters.getAll("actor"), AUDIT_ACTOR_FILTER_PATTERN)
+    val action = parseAuditFilterParam("action", call.request.queryParameters.getAll("action"), AUDIT_ACTION_FILTER_PATTERN)
+    call.respond(HttpStatusCode.OK, audit.list(limit = limit, actor = actor, action = action))
 }
 
 fun Route.configureMetricsRoutes(metrics: LedgerMetrics) {
@@ -184,50 +179,43 @@ fun Route.configurePaymentRoutes(
 ) {
     post("/api/v1/payments") {
         val request = call.receive<PaymentRequestDto>()
-        val key = call.request.headers["Idempotency-Key"]
-        call.respond(payments.pay(request, key, requestId = call.callId))
+        call.respond(payments.pay(request, call.request.headers["Idempotency-Key"], requestId = call.callId))
     }
     get("/api/v1/payments/{id}") {
         call.authorizeAdmin(adminAuthConfig, jwtClock, jwksCache) ?: return@get
-        val paymentId = parseUuidOrNull(call.parameters["id"])
-            ?: return@get call.respond(HttpStatusCode.BadRequest, ApiError("Invalid payment id"))
-        val summary = payments.findSummary(paymentId)
-            ?: return@get call.respond(HttpStatusCode.NotFound, ApiError("Payment not found"))
-        call.respond(HttpStatusCode.OK, summary)
+        handleLookupPayment(call, payments)
     }
     post("/api/v1/payments/{id}/refund") {
         val actor = call.authorizeAdmin(adminAuthConfig, jwtClock, jwksCache) ?: return@post
-        val paymentId = parsePaymentUuid(call.parameters["id"], metrics)
-            ?: return@post call.respond(HttpStatusCode.BadRequest, ApiError("Invalid payment id"))
-        val parsedBody = receiveRefundBodyOrRespondError(call, metrics) ?: return@post
-        val headerKey = call.request.headers["Idempotency-Key"]
-        respondRefundOutcome(
-            call,
-            refunds.refund(paymentId, headerKey, parsedBody.request, actor = actor, requestId = call.callId),
-        )
+        handleRefundPayment(call, refunds, metrics, actor)
     }
+}
+
+private suspend fun handleLookupPayment(call: ApplicationCall, payments: PaymentRepository) {
+    val paymentId = parseUuidOrNull(call.parameters["id"])
+        ?: return call.respond(HttpStatusCode.BadRequest, ApiError("Invalid payment id"))
+    val summary = payments.findSummary(paymentId)
+        ?: return call.respond(HttpStatusCode.NotFound, ApiError("Payment not found"))
+    call.respond(HttpStatusCode.OK, summary)
+}
+
+private suspend fun handleRefundPayment(
+    call: ApplicationCall,
+    refunds: RefundRepository,
+    metrics: LedgerMetrics?,
+    actor: String,
+) {
+    val paymentId = parsePaymentUuid(call.parameters["id"], metrics)
+        ?: return call.respond(HttpStatusCode.BadRequest, ApiError("Invalid payment id"))
+    val parsedBody = receiveRefundBodyOrRespondError(call, metrics) ?: return
+    val headerKey = call.request.headers["Idempotency-Key"]
+    respondRefundOutcome(
+        call,
+        refunds.refund(paymentId, headerKey, parsedBody.request, actor = actor, requestId = call.callId),
+    )
 }
 
 private data class ParsedRefundBody(val request: RefundRequestDto?)
-
-private fun parseUuidOrNull(rawId: String?): UUID? {
-    if (rawId.isNullOrBlank()) return null
-    return try {
-        UUID.fromString(rawId)
-    } catch (_: IllegalArgumentException) {
-        null
-    }
-}
-
-private fun parsePaymentUuid(rawId: String?, metrics: LedgerMetrics?): UUID? {
-    val parsed = parseUuidOrNull(rawId)
-    if (parsed == null) {
-        metrics?.recordRefundOutcome(RefundOutcomeMetric.INVALID)
-    }
-    return parsed
-}
-
-private val refundJson = Json { ignoreUnknownKeys = true; isLenient = true }
 
 private suspend fun receiveRefundBodyOrRespondError(
     call: ApplicationCall,
@@ -272,83 +260,45 @@ fun Route.configureAdminRoutes(
     }
     get("/api/v1/admin/outbox") {
         call.authorizeAdmin(adminAuthConfig, jwtClock, jwksCache) ?: return@get
-        val statusFilter = parseOutboxStatusParam(call.request.queryParameters.getAll("status"))
-        val limit = parseLimitParam(
-            values = call.request.queryParameters.getAll("limit"),
-            defaultLimit = OutboxRepository.DEFAULT_LIST_LIMIT,
-            maxLimit = OutboxRepository.MAX_LIST_LIMIT,
-        )
-        val offset = parseOffsetParam(call.request.queryParameters.getAll("offset"))
-        val events = outbox.listSummaries(status = statusFilter, limit = limit, offset = offset)
-        call.respond(
-            HttpStatusCode.OK,
-            OutboxEventListDto(events = events, statusFilter = statusFilter, limit = limit),
-        )
+        handleListOutbox(call, outbox)
     }
     post("/api/v1/admin/outbox/{id}/replay") {
         val actor = call.authorizeAdmin(adminAuthConfig, jwtClock, jwksCache) ?: return@post
-        val id = call.parameters["id"]
-            ?: return@post call.respond(HttpStatusCode.BadRequest, ApiError("Missing outbox event id"))
-        when (val result = outbox.replayDeadLetter(UUID.fromString(id), actor = actor)) {
-            is ReplayOutcome.Replayed -> {
-                metrics.recordOutboxReplay()
-                call.respond(HttpStatusCode.OK, result.event)
-            }
-            ReplayOutcome.NotFound ->
-                call.respond(HttpStatusCode.NotFound, ApiError("Outbox event not found"))
-            is ReplayOutcome.NotDeadLetter ->
-                call.respond(
-                    HttpStatusCode.Conflict,
-                    ApiError("Outbox event is ${result.currentStatus}; only DEAD_LETTER events can be replayed"),
-                )
+        handleReplayOutbox(call, outbox, metrics, actor)
+    }
+}
+
+private suspend fun handleListOutbox(call: ApplicationCall, outbox: OutboxRepository) {
+    val statusFilter = parseOutboxStatusParam(call.request.queryParameters.getAll("status"))
+    val limit = parseLimitParam(
+        values = call.request.queryParameters.getAll("limit"),
+        defaultLimit = OutboxRepository.DEFAULT_LIST_LIMIT,
+        maxLimit = OutboxRepository.MAX_LIST_LIMIT,
+    )
+    val offset = parseOffsetParam(call.request.queryParameters.getAll("offset"))
+    val events = outbox.listSummaries(status = statusFilter, limit = limit, offset = offset)
+    call.respond(HttpStatusCode.OK, OutboxEventListDto(events = events, statusFilter = statusFilter, limit = limit))
+}
+
+private suspend fun handleReplayOutbox(
+    call: ApplicationCall,
+    outbox: OutboxRepository,
+    metrics: LedgerMetrics,
+    actor: String,
+) {
+    val id = call.parameters["id"]
+        ?: return call.respond(HttpStatusCode.BadRequest, ApiError("Missing outbox event id"))
+    when (val result = outbox.replayDeadLetter(UUID.fromString(id), actor = actor)) {
+        is ReplayOutcome.Replayed -> {
+            metrics.recordOutboxReplay()
+            call.respond(HttpStatusCode.OK, result.event)
         }
+        ReplayOutcome.NotFound ->
+            call.respond(HttpStatusCode.NotFound, ApiError("Outbox event not found"))
+        is ReplayOutcome.NotDeadLetter ->
+            call.respond(
+                HttpStatusCode.Conflict,
+                ApiError("Outbox event is ${result.currentStatus}; only DEAD_LETTER events can be replayed"),
+            )
     }
-}
-
-private val ALLOWED_OUTBOX_STATUSES = OutboxEventStatus.entries.associateBy { it.name }
-private val AUDIT_ACTOR_FILTER_PATTERN = Regex("^[A-Za-z0-9._:@-]{1,${AuditRepository.MAX_FILTER_LENGTH}}$")
-private val AUDIT_ACTION_FILTER_PATTERN = Regex("^[A-Za-z0-9_:-]{1,${AuditRepository.MAX_FILTER_LENGTH}}$")
-
-private fun parseOutboxStatusParam(values: List<String>?): OutboxEventStatus? {
-    if (values == null) return null
-    require(values.size == 1) { "status parameter must be specified at most once" }
-    val raw = values.single()
-    return ALLOWED_OUTBOX_STATUSES[raw]
-        ?: throw IllegalArgumentException(
-            "Invalid status '$raw'; allowed values: ${ALLOWED_OUTBOX_STATUSES.keys.joinToString(", ")}",
-        )
-}
-
-private fun parseAuditFilterParam(name: String, values: List<String>?, pattern: Regex): String? {
-    if (values == null) return null
-    require(values.size == 1) { "$name parameter must be specified at most once" }
-    val raw = values.single()
-    require(pattern.matches(raw)) {
-        "Invalid $name filter; must be 1..${AuditRepository.MAX_FILTER_LENGTH} allowed characters"
-    }
-    return raw
-}
-
-private fun parseLimitParam(values: List<String>?, defaultLimit: Int, maxLimit: Int): Int {
-    if (values == null) return defaultLimit
-    require(values.size == 1) { "limit parameter must be specified at most once" }
-    val raw = values.single()
-    val parsed = raw.toIntOrNull()
-        ?: throw IllegalArgumentException(
-            "Invalid limit '$raw'; must be an integer between 1 and $maxLimit",
-        )
-    require(parsed in 1..maxLimit) {
-        "limit must be between 1 and $maxLimit"
-    }
-    return parsed
-}
-
-private fun parseOffsetParam(values: List<String>?): Long {
-    if (values == null) return 0L
-    require(values.size == 1) { "offset parameter must be specified at most once" }
-    val raw = values.single()
-    val parsed = raw.toLongOrNull()
-        ?: throw IllegalArgumentException("Invalid offset '$raw'; must be a non-negative integer")
-    require(parsed >= 0L) { "offset must be non-negative" }
-    return parsed
 }

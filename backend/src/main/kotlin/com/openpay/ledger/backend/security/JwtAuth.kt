@@ -99,6 +99,19 @@ object JwtAuth {
         return token
     }
 
+    private data class ParsedJwt(
+        val signingInput: String,
+        val encodedPayload: String,
+        val header: JsonObject,
+        val alg: String,
+        val providedSig: ByteArray,
+    )
+
+    private sealed interface JwtParseResult {
+        data class Ok(val jwt: ParsedJwt) : JwtParseResult
+        data class Failed(val rejection: JwtVerificationResult.Rejected) : JwtParseResult
+    }
+
     fun verify(
         token: String,
         config: JwtAuthConfig,
@@ -108,31 +121,29 @@ object JwtAuth {
         if (!config.enabled && jwksCache == null) {
             return reject(HttpStatusCode.ServiceUnavailable, "JWT authentication is not configured")
         }
-        val parts = splitAndValidateParts(token)
-            ?: return reject(HttpStatusCode.Unauthorized, "Malformed bearer token")
-        val (encodedHeader, encodedPayload, encodedSignature) = parts
-
-        val header = parseJsonObject(decodeBase64Url(encodedHeader))
-            ?: return reject(HttpStatusCode.Unauthorized, "Malformed bearer token header")
-        val alg = extractValidatedAlgorithm(header)
-            ?: return reject(HttpStatusCode.Unauthorized, "Unsupported bearer token algorithm")
-
-        val providedSig = decodeBase64Url(encodedSignature)
-            ?: return reject(HttpStatusCode.Unauthorized, "Malformed bearer token signature")
+        val jwt = when (val parsed = parseJwtEnvelope(token)) {
+            is JwtParseResult.Ok -> parsed.jwt
+            is JwtParseResult.Failed -> return parsed.rejection
+        }
         val nowEpochSeconds = clock()
-        verifySignature(
-            alg = alg,
-            header = header,
-            signingInput = "$encodedHeader.$encodedPayload",
-            providedSig = providedSig,
-            config = config,
-            jwksCache = jwksCache,
-            nowEpochSeconds = nowEpochSeconds,
-        )?.let { return it }
-
-        val payload = parseJsonObject(decodeBase64Url(encodedPayload))
+        verifySignature(jwt.alg, jwt.header, jwt.signingInput, jwt.providedSig, config, jwksCache, nowEpochSeconds)
+            ?.let { return it }
+        val payload = parseJsonObject(decodeBase64Url(jwt.encodedPayload))
             ?: return reject(HttpStatusCode.Unauthorized, "Malformed bearer token payload")
         return validateClaims(payload, config, nowEpochSeconds)
+    }
+
+    private fun parseJwtEnvelope(token: String): JwtParseResult {
+        val parts = splitAndValidateParts(token)
+            ?: return JwtParseResult.Failed(reject(HttpStatusCode.Unauthorized, "Malformed bearer token"))
+        val (encodedHeader, encodedPayload, encodedSignature) = parts
+        val header = parseJsonObject(decodeBase64Url(encodedHeader))
+            ?: return JwtParseResult.Failed(reject(HttpStatusCode.Unauthorized, "Malformed bearer token header"))
+        val alg = extractValidatedAlgorithm(header)
+            ?: return JwtParseResult.Failed(reject(HttpStatusCode.Unauthorized, "Unsupported bearer token algorithm"))
+        val providedSig = decodeBase64Url(encodedSignature)
+            ?: return JwtParseResult.Failed(reject(HttpStatusCode.Unauthorized, "Malformed bearer token signature"))
+        return JwtParseResult.Ok(ParsedJwt("$encodedHeader.$encodedPayload", encodedPayload, header, alg, providedSig))
     }
 
     internal fun verifyHmacSha256(signingInput: String, providedSignature: ByteArray, secret: String): Boolean {

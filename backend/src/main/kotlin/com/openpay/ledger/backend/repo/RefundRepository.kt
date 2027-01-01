@@ -46,6 +46,25 @@ class RefundRepository(
 ) {
     private class ClearingBalanceException(message: String) : RuntimeException(message)
 
+    private data class RefundContext(
+        val paymentId: UUID,
+        val accountId: UUID,
+        val amountCents: Long,
+        val key: String,
+        val reason: String?,
+        val actor: String,
+        val requestId: String?,
+        val now: OffsetDateTime,
+    )
+
+    private data class RefundCommand(
+        val paymentId: UUID,
+        val key: String,
+        val reason: String?,
+        val actor: String,
+        val requestId: String?,
+    )
+
     private companion object {
         const val UNIQUE_VIOLATION_SQL_STATE = "23505"
         const val TYPE_DEBIT = "DEBIT"
@@ -74,71 +93,72 @@ class RefundRepository(
             return recordAndReturn(RefundOutcome.Invalid("reason must be at most $MAX_REASON_LENGTH characters"))
         }
 
-        val outcome = executeWithConflictFallback(paymentId, key, rawReason, actor, requestId)
+        val command = RefundCommand(paymentId, key, rawReason, actor, requestId)
+        val outcome = executeWithConflictFallback(command)
         return recordAndReturn(outcome)
     }
 
-    private fun executeWithConflictFallback(
-        paymentId: UUID,
-        key: String,
-        reason: String?,
-        actor: String,
-        requestId: String?,
-    ): RefundOutcome = try {
-        executeRefund(paymentId, key, reason, actor, requestId)
-            ?: transaction { resolveNonRefundableOutcome(paymentId, key, reason) }
+    private fun executeWithConflictFallback(command: RefundCommand): RefundOutcome = try {
+        executeRefund(command)
+            ?: transaction { resolveNonRefundableOutcome(command.paymentId, command.key, command.reason) }
     } catch (ex: ClearingBalanceException) {
         RefundOutcome.Conflict(ex.message ?: "Insufficient merchant clearing balance for refund")
     } catch (ex: Throwable) {
         if (isUniqueConstraintViolation(ex)) {
-            transaction { findExistingRefund(key, paymentId, reason) }
-                ?: RefundOutcome.Conflict("Concurrent refund conflict for idempotency key '$key'")
+            transaction { findExistingRefund(command.key, command.paymentId, command.reason) }
+                ?: RefundOutcome.Conflict("Concurrent refund conflict for idempotency key '${command.key}'")
         } else {
             throw ex
         }
     }
 
-    private fun executeRefund(
-        paymentId: UUID,
-        key: String,
-        reason: String?,
-        actor: String,
-        requestId: String?,
-    ): RefundOutcome? = transaction {
-        findExistingRefund(key, paymentId, reason)?.let { return@transaction it }
+    private fun executeRefund(command: RefundCommand): RefundOutcome? = transaction {
+        findExistingRefund(command.key, command.paymentId, command.reason)?.let { return@transaction it }
+        val ctx = transitionPaymentToRefunded(command) ?: return@transaction null
+        debitClearingAccount(ctx.amountCents, ctx.now)
+        val newBalance = creditCustomerAccount(ctx.accountId, ctx.amountCents, ctx.now)
+        val entryId = recordCompensatingEntry(ctx)
+        enqueueRefundOutbox(ctx, entryId, newBalance)
+        recordRefundAudit(ctx.paymentId, ctx.actor, ctx.now)
+        buildRefundOutcome(ctx, entryId, newBalance)
+    }
 
+    private fun transitionPaymentToRefunded(command: RefundCommand): RefundContext? {
         val transitioned = TransactionsTable.update({
-            (TransactionsTable.id eq paymentId) and
+            (TransactionsTable.id eq command.paymentId) and
                 (TransactionsTable.type eq TYPE_DEBIT) and
                 (TransactionsTable.status eq STATUS_COMPLETED)
         }) {
             it[status] = STATUS_REFUNDED
         }
-        if (transitioned == 0) return@transaction null
-
+        if (transitioned == 0) return null
         val payment = TransactionsTable.selectAll()
-            .where { TransactionsTable.id eq paymentId }
+            .where { TransactionsTable.id eq command.paymentId }
             .first()
-        val accountId = payment[TransactionsTable.accountId]
-        val amountCents = payment[TransactionsTable.amount]
-        val now = OffsetDateTime.now()
-
-        debitClearingAccount(amountCents, now)
-        val newBalance = creditCustomerAccount(accountId, amountCents, now)
-        val entryId = recordCompensatingEntry(paymentId, accountId, amountCents, key, reason, now)
-        enqueueRefundOutbox(paymentId, entryId, accountId, amountCents, key, newBalance, reason, now, requestId)
-        recordRefundAudit(paymentId, actor, now)
-
-        val result = RefundResultDto(
-            paymentId = paymentId.toString(),
-            refundJournalEntryId = entryId.toString(),
-            accountId = accountId.toString(),
-            amountCents = amountCents,
-            newBalanceCents = newBalance,
-            status = STATUS_REFUNDED,
+        return RefundContext(
+            paymentId = command.paymentId,
+            accountId = payment[TransactionsTable.accountId],
+            amountCents = payment[TransactionsTable.amount],
+            key = command.key,
+            reason = command.reason,
+            actor = command.actor,
+            requestId = command.requestId,
+            now = OffsetDateTime.now(),
         )
-        RefundOutcome.Refunded(result = result, replayed = false)
     }
+
+    private fun buildRefundOutcome(ctx: RefundContext, entryId: UUID, newBalance: Long): RefundOutcome.Refunded =
+        RefundOutcome.Refunded(
+            result = RefundResultDto(
+                paymentId = ctx.paymentId.toString(),
+                refundJournalEntryId = entryId.toString(),
+                accountId = ctx.accountId.toString(),
+                amountCents = ctx.amountCents,
+                newBalanceCents = newBalance,
+                status = STATUS_REFUNDED,
+            ),
+            replayed = false,
+        )
 
     private fun findExistingRefund(key: String, paymentId: UUID, reason: String?): RefundOutcome? {
         val entry = JournalEntriesTable.selectAll()
@@ -214,60 +234,40 @@ class RefundRepository(
             .first()[AccountsTable.balance]
     }
 
-    private fun recordCompensatingEntry(
-        paymentId: UUID,
-        accountId: UUID,
-        amountCents: Long,
-        key: String,
-        reason: String?,
-        now: OffsetDateTime,
-    ): UUID {
-        val description = refundDescription(paymentId, reason)
-        return ledger.recordEntryInTransaction(
-            JournalEntryDraft(
-                transactionId = paymentId,
-                idempotencyKey = key,
-                entryType = JournalEntryType.REFUND,
-                description = description,
-                lines = listOf(
-                    LedgerLineSpec(SystemAccounts.MERCHANT_CLEARING_ID, LedgerDirection.DEBIT, amountCents),
-                    LedgerLineSpec(accountId, LedgerDirection.CREDIT, amountCents),
-                ),
+    private fun recordCompensatingEntry(ctx: RefundContext): UUID = ledger.recordEntryInTransaction(
+        JournalEntryDraft(
+            transactionId = ctx.paymentId,
+            idempotencyKey = ctx.key,
+            entryType = JournalEntryType.REFUND,
+            description = refundDescription(ctx.paymentId, ctx.reason),
+            lines = listOf(
+                LedgerLineSpec(SystemAccounts.MERCHANT_CLEARING_ID, LedgerDirection.DEBIT, ctx.amountCents),
+                LedgerLineSpec(ctx.accountId, LedgerDirection.CREDIT, ctx.amountCents),
             ),
-            now = now,
-        )
-    }
+        ),
+        now = ctx.now,
+    )
 
-    private fun enqueueRefundOutbox(
-        paymentId: UUID,
-        entryId: UUID,
-        accountId: UUID,
-        amountCents: Long,
-        key: String,
-        newBalance: Long,
-        reason: String?,
-        now: OffsetDateTime,
-        requestId: String?,
-    ) {
+    private fun enqueueRefundOutbox(ctx: RefundContext, entryId: UUID, newBalance: Long) {
         val payload = PaymentRefundedPayload(
-            paymentId = paymentId.toString(),
+            paymentId = ctx.paymentId.toString(),
             refundJournalEntryId = entryId.toString(),
-            accountId = accountId.toString(),
-            amountCents = amountCents,
-            idempotencyKey = key,
+            accountId = ctx.accountId.toString(),
+            amountCents = ctx.amountCents,
+            idempotencyKey = ctx.key,
             newBalanceCents = newBalance,
-            reason = reason,
-            occurredAtIso = now.format(DateTimeFormatter.ISO_OFFSET_DATE_TIME),
-            requestId = requestId,
+            reason = ctx.reason,
+            occurredAtIso = ctx.now.format(DateTimeFormatter.ISO_OFFSET_DATE_TIME),
+            requestId = ctx.requestId,
         )
         outbox.enqueueInTransaction(
             OutboxDraft(
                 aggregateType = "payment",
-                aggregateId = paymentId,
+                aggregateId = ctx.paymentId,
                 eventType = EVENT_PAYMENT_REFUNDED,
                 payload = Json.encodeToString(PaymentRefundedPayload.serializer(), payload),
             ),
-            now = now,
+            now = ctx.now,
         )
     }
 
