@@ -354,6 +354,78 @@ class PaymentRefundTest {
     }
 
     @Test
+    fun refundIdempotencyKeyWithDifferentReasonReturns409AndIncrementsConflictMetric() = testApplication {
+        val paymentId = fundAndPay(8_000L, 2_000L, "ref-reason-pay-1")
+        val metrics = LedgerMetrics()
+        application {
+            module(
+                outboxWorkerConfig = OutboxWorkerConfig(enabled = false),
+                outboxRepository = outbox,
+                metrics = metrics,
+                adminAuthConfig = adminConfig,
+            )
+        }
+
+        val key = "ref-reason-idem-1"
+        val firstBody = postRefund(paymentId, key, RefundRequestDto(reason = "Duplicate charge"), HttpStatusCode.OK)
+        val replayBody = postRefund(paymentId, key, RefundRequestDto(reason = "Duplicate charge"), HttpStatusCode.OK)
+        assertEquals(firstBody, replayBody)
+
+        postRefund(paymentId, key, RefundRequestDto(reason = "Fraud"), HttpStatusCode.Conflict)
+        postRefund(paymentId, key, null, HttpStatusCode.Conflict)
+
+        assertEquals(8_000L, currentBalance(accountId))
+        assertEquals(0L, currentBalance(SystemAccounts.MERCHANT_CLEARING_ID))
+        assertEquals(
+            1L,
+            transaction {
+                JournalEntriesTable.selectAll()
+                    .where { JournalEntriesTable.entryType eq JournalEntryType.REFUND.name }
+                    .count()
+            },
+        )
+        assertEquals(
+            1L,
+            transaction {
+                OutboxEventsTable.selectAll()
+                    .where { OutboxEventsTable.eventType eq "PAYMENT_REFUNDED" }
+                    .count()
+            },
+        )
+        assertEquals(
+            1L,
+            transaction {
+                AuditEventsTable.selectAll()
+                    .where { AuditEventsTable.action eq "PAYMENT_REFUNDED" }
+                    .count()
+            },
+        )
+
+        val metricsBody = client.get("/metrics").bodyAsText()
+        assertMetricValue(metricsBody, """openpay_refunds_total{status="accepted"}""", "1.0")
+        assertMetricValue(metricsBody, """openpay_refunds_total{status="idempotent"}""", "1.0")
+        assertMetricValue(metricsBody, """openpay_refunds_total{status="conflict"}""", "2.0")
+    }
+
+    private suspend fun io.ktor.server.testing.ApplicationTestBuilder.postRefund(
+        paymentId: UUID,
+        key: String,
+        body: RefundRequestDto?,
+        expectedStatus: HttpStatusCode,
+    ): String {
+        val resp = client.post("/api/v1/payments/$paymentId/refund") {
+            header(AdminAuth.HEADER_ADMIN_API_KEY, adminKey)
+            header("Idempotency-Key", key)
+            if (body != null) {
+                contentType(ContentType.Application.Json)
+                setBody(json.encodeToString(RefundRequestDto.serializer(), body))
+            }
+        }
+        assertEquals(expectedStatus, resp.status)
+        return resp.bodyAsText()
+    }
+
+    @Test
     fun concurrentDoubleRefundWithDifferentKeysAllowsExactlyOneAndKeepsReconcileBalanced() {
         val paymentId = fundAndPay(10_000L, 4_000L, "conc-ref-pay-1")
         val refunds = RefundRepository(outbox = outbox, ledger = ledger)

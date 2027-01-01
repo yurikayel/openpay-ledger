@@ -163,6 +163,56 @@ class PaymentConcurrencyAndValidationTest {
     }
 
     @Test
+    fun idempotencyKeyWithDifferentCounterpartyThrowsConflict() {
+        val key = "idem-counterparty-conflict"
+        val first = payments.pay(
+            PaymentRequestDto(accountId.toString(), 1_000L, "Coffee Shop", key),
+            headerKey = key,
+        )
+        val replay = payments.pay(
+            PaymentRequestDto(accountId.toString(), 1_000L, "Coffee Shop", key),
+            headerKey = key,
+        )
+        assertEquals(first.transactionId, replay.transactionId)
+
+        assertFailsWith<IdempotencyConflictException> {
+            payments.pay(
+                PaymentRequestDto(accountId.toString(), 1_000L, "Casino", key),
+                headerKey = key,
+            )
+        }
+        assertEquals(9_000L, currentBalance(accountId))
+        assertEquals(1L, transaction { TransactionsTable.selectAll().count() })
+        assertEquals(1L, transaction { OutboxEventsTable.selectAll().count() })
+        assertEquals(1L, transaction { JournalEntriesTable.selectAll().count() })
+    }
+
+    @Test
+    fun concurrentIdempotencyKeyWithDifferentCounterpartyAllowsWinnerAndRejectsConflict() {
+        val key = "idem-race-counterparty-mismatch"
+        val results = runConcurrently(8) { idx ->
+            payments.pay(
+                PaymentRequestDto(accountId.toString(), 1_500L, "Merchant-$idx", key),
+                headerKey = key,
+            )
+        }
+
+        val successes = results.filter { it.isSuccess }
+        val failures = results.filter { it.isFailure }
+        assertEquals(1, successes.size, "Expected exactly 1 winner, got: $results")
+        assertEquals(7, failures.size)
+        assertTrue(
+            failures.all { it.exceptionOrNull() is IdempotencyConflictException },
+            "Expected IdempotencyConflictException for mismatched payloads, got: ${failures.map { it.exceptionOrNull() }}",
+        )
+        assertEquals(8_500L, currentBalance(accountId))
+        assertEquals(1L, transaction { TransactionsTable.selectAll().count() })
+        assertEquals(1L, transaction { OutboxEventsTable.selectAll().count() })
+        assertEquals(1L, transaction { JournalEntriesTable.selectAll().count() })
+        assertEquals(1_500L to 1_500L, ledger.ledgerTotals())
+    }
+
+    @Test
     fun nonPositiveAmountIsRejectedBeforeDebit() {
         assertFailsWith<IllegalArgumentException> {
             payments.pay(PaymentRequestDto(accountId.toString(), 0L, "Merchant", "idem-zero"), headerKey = null)

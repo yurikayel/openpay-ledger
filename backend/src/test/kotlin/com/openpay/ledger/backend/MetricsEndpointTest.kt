@@ -25,6 +25,7 @@ import io.ktor.http.contentType
 import io.ktor.server.testing.testApplication
 import kotlinx.serialization.json.Json
 import org.jetbrains.exposed.sql.insert
+import org.jetbrains.exposed.sql.selectAll
 import org.jetbrains.exposed.sql.transactions.transaction
 import java.time.OffsetDateTime
 import java.util.UUID
@@ -146,6 +147,74 @@ class MetricsEndpointTest {
         assertMetricValue(body, "openpay_credits_total", "1.0")
         assertMetricValue(body, "openpay_outbox_pending", "1.0")
         assertMetricValue(body, "openpay_outbox_dlq", "1.0")
+    }
+
+    @Test
+    fun paymentPayloadMismatchesReturn409AndIncrementConflictMetric() = testApplication {
+        val otherAccountId = insertActiveAccount(balanceCents = 5_000L)
+        val metrics = LedgerMetrics()
+        application {
+            module(
+                outboxWorkerConfig = OutboxWorkerConfig(enabled = false),
+                outboxRepository = outbox,
+                metrics = metrics,
+            )
+        }
+
+        val key = "metric-idem-mismatch"
+        val base = PaymentRequestDto(accountId.toString(), 1_000L, "Cafe", key)
+        val firstBody = postPaymentBody(base, key, HttpStatusCode.OK)
+        val replayBody = postPaymentBody(base, key, HttpStatusCode.OK)
+        assertEquals(firstBody, replayBody)
+
+        postPaymentBody(base.copy(amountCents = 1_500L), key, HttpStatusCode.Conflict)
+        postPaymentBody(base.copy(accountId = otherAccountId.toString()), key, HttpStatusCode.Conflict)
+        postPaymentBody(base.copy(counterparty = "Casino"), key, HttpStatusCode.Conflict)
+
+        assertEquals(1L, transaction { TransactionsTable.selectAll().count() })
+        assertEquals(1L, transaction { OutboxEventsTable.selectAll().count() })
+        assertEquals(4_000L, currentBalance(accountId))
+        assertEquals(5_000L, currentBalance(otherAccountId))
+
+        val body = client.get("/metrics").bodyAsText()
+        assertMetricValue(body, """openpay_payments_total{outcome="accepted"}""", "1.0")
+        assertMetricValue(body, """openpay_payments_total{outcome="idempotent"}""", "1.0")
+        assertMetricValue(body, """openpay_payments_total{outcome="conflict"}""", "3.0")
+    }
+
+    private fun insertActiveAccount(balanceCents: Long): UUID {
+        val id = UUID.randomUUID()
+        transaction {
+            AccountsTable.insert {
+                it[AccountsTable.id] = id
+                it[ownerName] = "Other Holder"
+                it[email] = "other-${UUID.randomUUID()}@example.test"
+                it[balance] = balanceCents
+                it[currency] = "BRL"
+                it[status] = "ACTIVE"
+                it[createdAt] = OffsetDateTime.now()
+                it[updatedAt] = OffsetDateTime.now()
+            }
+        }
+        return id
+    }
+
+    private fun currentBalance(id: UUID): Long = transaction {
+        AccountsTable.selectAll().where { AccountsTable.id eq id }.first()[AccountsTable.balance]
+    }
+
+    private suspend fun io.ktor.server.testing.ApplicationTestBuilder.postPaymentBody(
+        payload: PaymentRequestDto,
+        key: String,
+        expectedStatus: HttpStatusCode,
+    ): String {
+        val resp = client.post("/api/v1/payments") {
+            contentType(ContentType.Application.Json)
+            header("Idempotency-Key", key)
+            setBody(json.encodeToString(PaymentRequestDto.serializer(), payload))
+        }
+        assertEquals(expectedStatus, resp.status)
+        return resp.bodyAsText()
     }
 
     private fun assertMetricValue(scrapeBody: String, sampleKey: String, expectedValue: String) {
