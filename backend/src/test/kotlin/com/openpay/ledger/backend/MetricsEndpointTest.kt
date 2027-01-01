@@ -68,12 +68,8 @@ class MetricsEndpointTest {
     @Test
     fun metricsEndpointExposesPrometheusBusinessMetricsAfterPaymentsAndCredits() = testApplication {
         val metrics = LedgerMetrics(
-            outboxPendingProvider = {
-                outbox.countByStatus(listOf(OutboxEventStatus.PENDING, OutboxEventStatus.FAILED))
-            },
-            outboxDlqProvider = {
-                outbox.countByStatus(listOf(OutboxEventStatus.DEAD_LETTER))
-            },
+            outboxPendingProvider = { outbox.countByStatus(listOf(OutboxEventStatus.PENDING, OutboxEventStatus.FAILED)) },
+            outboxDlqProvider = { outbox.countByStatus(listOf(OutboxEventStatus.DEAD_LETTER)) },
         )
         val payments = PaymentRepository(outbox = outbox, metrics = metrics)
 
@@ -85,49 +81,13 @@ class MetricsEndpointTest {
             )
         }
 
-        // Accepted payment (also enqueues 1 PENDING outbox event)
         val acceptedPayload = PaymentRequestDto(accountId.toString(), 2_000L, "Cafe", "metric-pay-1")
-        val okResp = client.post("/api/v1/payments") {
-            contentType(ContentType.Application.Json)
-            header("Idempotency-Key", "metric-pay-1")
-            setBody(json.encodeToString(PaymentRequestDto.serializer(), acceptedPayload))
-        }
-        assertEquals(HttpStatusCode.OK, okResp.status)
+        postPaymentBody(acceptedPayload, "metric-pay-1", HttpStatusCode.OK)
+        postPaymentBody(acceptedPayload, "metric-pay-1", HttpStatusCode.OK)
+        postPaymentBody(acceptedPayload.copy(amountCents = 2_500L), "metric-pay-1", HttpStatusCode.Conflict)
+        postPaymentBody(PaymentRequestDto(accountId.toString(), 99_000L, "Yacht", "metric-pay-over"), null, HttpStatusCode.BadRequest)
+        postPaymentBody(PaymentRequestDto(accountId.toString(), 0L, "Invalid", "metric-pay-zero"), null, HttpStatusCode.BadRequest)
 
-        // Idempotent replay
-        val replayResp = client.post("/api/v1/payments") {
-            contentType(ContentType.Application.Json)
-            header("Idempotency-Key", "metric-pay-1")
-            setBody(json.encodeToString(PaymentRequestDto.serializer(), acceptedPayload))
-        }
-        assertEquals(HttpStatusCode.OK, replayResp.status)
-
-        // Conflict (same key, different amount)
-        val conflictPayload = PaymentRequestDto(accountId.toString(), 2_500L, "Cafe", "metric-pay-1")
-        val conflictResp = client.post("/api/v1/payments") {
-            contentType(ContentType.Application.Json)
-            header("Idempotency-Key", "metric-pay-1")
-            setBody(json.encodeToString(PaymentRequestDto.serializer(), conflictPayload))
-        }
-        assertEquals(HttpStatusCode.Conflict, conflictResp.status)
-
-        // Insufficient funds
-        val overdraftPayload = PaymentRequestDto(accountId.toString(), 99_000L, "Yacht", "metric-pay-over")
-        val overdraftResp = client.post("/api/v1/payments") {
-            contentType(ContentType.Application.Json)
-            setBody(json.encodeToString(PaymentRequestDto.serializer(), overdraftPayload))
-        }
-        assertEquals(HttpStatusCode.BadRequest, overdraftResp.status)
-
-        // Invalid request (non-positive amount)
-        val invalidPayload = PaymentRequestDto(accountId.toString(), 0L, "Invalid", "metric-pay-zero")
-        val invalidResp = client.post("/api/v1/payments") {
-            contentType(ContentType.Application.Json)
-            setBody(json.encodeToString(PaymentRequestDto.serializer(), invalidPayload))
-        }
-        assertEquals(HttpStatusCode.BadRequest, invalidResp.status)
-
-        // Credit + dead-letter outbox event
         payments.credit(accountId, 1_000L, "metric-credit-1", "Bonus")
         val dlqId = outbox.enqueue(OutboxDraft("payment", UUID.randomUUID(), "payment.completed", "{}"))
         outbox.markDeadLetter(dlqId, "exhausted retries")
@@ -137,8 +97,10 @@ class MetricsEndpointTest {
         val contentType = metricsResp.headers[HttpHeaders.ContentType].orEmpty()
         assertTrue(contentType.contains("text/plain"), "Unexpected content type: $contentType")
         assertTrue(contentType.contains("version=0.0.4"), "Expected Prometheus 0.0.4 content type, got: $contentType")
+        assertBusinessMetricsScrape(metricsResp.bodyAsText())
+    }
 
-        val body = metricsResp.bodyAsText()
+    private fun assertBusinessMetricsScrape(body: String) {
         assertMetricValue(body, """openpay_payments_total{outcome="accepted"}""", "1.0")
         assertMetricValue(body, """openpay_payments_total{outcome="idempotent"}""", "1.0")
         assertMetricValue(body, """openpay_payments_total{outcome="conflict"}""", "1.0")
@@ -205,12 +167,14 @@ class MetricsEndpointTest {
 
     private suspend fun io.ktor.server.testing.ApplicationTestBuilder.postPaymentBody(
         payload: PaymentRequestDto,
-        key: String,
+        key: String?,
         expectedStatus: HttpStatusCode,
     ): String {
         val resp = client.post("/api/v1/payments") {
             contentType(ContentType.Application.Json)
-            header("Idempotency-Key", key)
+            if (key != null) {
+                header("Idempotency-Key", key)
+            }
             setBody(json.encodeToString(PaymentRequestDto.serializer(), payload))
         }
         assertEquals(expectedStatus, resp.status)
